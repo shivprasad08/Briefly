@@ -22,8 +22,6 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
 parts/
 sdist/
 var/
@@ -37,6 +35,7 @@ MANIFEST
 .pytest_cache/
 .coverage
 htmlcov/
+backend/.pytest.sqlite3
 
 # Environment
 .env
@@ -45,6 +44,8 @@ htmlcov/
 venv/
 ENV/
 env/
+.venv/
+venv*/
 
 # IDE
 .vscode/
@@ -64,8 +65,11 @@ out/
 
 # Generated
 backend/storage/
-backend/faiss_indexes/
+backend/backend/
+**/faiss_indexes/
 *.db
+*.backup.db
+briefly_backup.sql
 .sqlite
 
 # OS
