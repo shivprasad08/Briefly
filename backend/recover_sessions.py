@@ -7,6 +7,7 @@ from pathlib import Path
 from datetime import datetime
 from sqlmodel import select
 from database import async_session, init_db
+from config import BACKEND_DIR, STORAGE_DIR
 from models import Session, Document
 
 
@@ -17,8 +18,8 @@ async def recover_sessions():
     
     await init_db()
     
-    faiss_dir = Path("backend/faiss_indexes")
-    storage_dir = Path("backend/storage")
+    faiss_dir = BACKEND_DIR / "faiss_indexes"
+    storage_dir = STORAGE_DIR
     
     # Find all session directories
     session_dirs = [d for d in faiss_dir.iterdir() if d.is_dir() and d.name.startswith("session_")]

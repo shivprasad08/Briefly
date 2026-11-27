@@ -1,42 +1,31 @@
 #!/usr/bin/env python
 """
-Database initialization and utility script.
+Database initialization script.
 Usage:
-    python init_db.py  # Create tables
+    python init_db.py  # Create any missing tables (run migrate_db.py afterwards)
 """
 
 import asyncio
-import os
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 
+from sqlmodel import SQLModel
+
 from database import init_db
-from models import (  # Import all models so SQLModel metadata includes every table
-    User,
-    Session,
-    Document,
-    ChatMessage,
-    Conversation,
-    ConversationMessage,
-)
+import models  # noqa: F401 - register every table on SQLModel.metadata
 
 
 async def main():
-    print("🔄 Initializing database...")
+    print("Initializing database...")
     try:
         await init_db()
-        print("✅ Database initialized successfully!")
-        print("   Tables created:")
-        print("   - User")
-        print("   - Session")
-        print("   - Document")
-        print("   - ChatMessage")
-        print("   - Conversation")
-        print("   - ConversationMessage")
     except Exception as e:
-        print(f"❌ Database initialization failed: {e}")
+        print(f"Database initialization failed: {e}")
         raise
+    print("Database initialized. Tables defined in models.py:")
+    for name in sorted(SQLModel.metadata.tables):
+        print(f"   - {name}")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,8 @@
-version: "3.8"
-
+﻿
 services:
   postgres:
     image: pgvector/pgvector:pg15
-    container_name: meeting_assistant_db
+    container_name: briefly_db
     environment:
       POSTGRES_USER: assistant_user
       POSTGRES_PASSWORD: secure_password_123
@@ -17,6 +16,24 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # Throwaway database for the postgres integration tests (data lives in RAM).
+  postgres-test:
+    image: pgvector/pgvector:pg15
+    container_name: briefly_db_test
+    environment:
+      POSTGRES_USER: assistant_user
+      POSTGRES_PASSWORD: secure_password_123
+      POSTGRES_DB: meeting_assistant
+    ports:
+      - "5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U assistant_user"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
 volumes:
   postgres_data:
