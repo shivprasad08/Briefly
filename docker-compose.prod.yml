@@ -1,9 +1,7 @@
-version: "3.8"
-
 services:
   postgres:
-    image: postgres:15-alpine
-    container_name: meeting_assistant_db
+    image: pgvector/pgvector:pg15
+    container_name: briefly_db_prod
     environment:
       POSTGRES_USER: assistant_user
       POSTGRES_PASSWORD: secure_password_123
