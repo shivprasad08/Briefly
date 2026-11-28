@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 import database
-import hybrid_search
+import embeddings
 import service
 from auth import create_access_token
 from main import app
@@ -64,7 +64,7 @@ async def test_chat_returns_citations_with_page_numbers(api, seed, monkeypatch):
         (2, "The launch is planned for June. Marketing starts in May.", unit_vector((0, 1.0))),
         (4, "The approved budget is 2 million euros. It was signed off in March.", unit_vector((1, 1.0))),
     ])
-    monkeypatch.setattr(hybrid_search, "embed_query", lambda q: unit_vector((0, 1.0), (1, 0.5)))
+    monkeypatch.setattr(embeddings, "embed_query", lambda q: unit_vector((0, 1.0), (1, 0.5)))
     groq = FakeGroq()
     monkeypatch.setattr(service, "get_llm", lambda: groq)
 

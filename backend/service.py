@@ -1,6 +1,7 @@
-import asyncio
+import logging
 import os
 import re
+import unicodedata
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,7 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+import embeddings
 from citations import build_citations, format_sources
 from config import (
     BACKEND_DIR,
@@ -33,6 +35,8 @@ from models import (
     Document,
     Session,
 )
+
+logger = logging.getLogger(__name__)
 
 # Groq on-demand tier has a low TPM limit; trim very large docs before summarizing.
 SUMMARY_MAX_CHARS = 12000  # ~5-6k tokens
@@ -86,14 +90,20 @@ def llm_text(response: Any) -> str:
             part.get("text", "") if isinstance(part, dict) else str(part) for part in content
         )
     text = _THINK_RE.sub("", str(content or ""))
-    return text.strip()
+    # LLM output is stored (summaries, answers), so keep it Postgres-safe too.
+    return sanitize_page_text(text).strip()
+
+
+class UnreadablePDFError(ValueError):
+    """The PDF has no usable text. The message is safe to show users."""
 
 
 # ---------- Files ----------
 
 def safe_filename(filename: str) -> str:
     """Strip any directory components from an uploaded filename."""
-    name = os.path.basename((filename or "").replace("\\", "/")).strip()
+    name = sanitize_page_text(os.path.basename((filename or "").replace("\\", "/")))
+    name = name.replace("\n", " ").replace("\t", " ").strip()
     return name or "upload.pdf"
 
 
@@ -146,10 +156,39 @@ def resolve_document_path(document: Document) -> Optional[Path]:
 
 # ---------- Extraction & chunking ----------
 
+_LIGATURES = str.maketrans({
+    "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl",
+    "ﬅ": "st", "ﬆ": "st",
+})
+# Line-break-like controls become "\n" so words on either side don't merge.
+_LINE_BREAKS_RE = re.compile(r"\r\n?|[\x0b\x0c\x85  ]")
+# Every other C0/C1 control (incl. NUL and DEL), except \t and \n, plus lone surrogates.
+_STRIP_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def sanitize_page_text(text: str) -> str:
+    """Make extracted PDF text safe for Postgres and consistent for search/quotes.
+
+    Removes NUL and other control characters (keeping \\n and \\t), drops lone
+    UTF-16 surrogates, expands common ligatures and normalises to NFC. Everything
+    else (Greek, math symbols, accented names) is kept as is.
+    """
+    if not text:
+        return ""
+    text = _LINE_BREAKS_RE.sub("\n", text)
+    text = _STRIP_RE.sub("", text)
+    text = text.translate(_LIGATURES)
+    return unicodedata.normalize("NFC", text)
+
+
 def extract_pages(file_path: str) -> List[str]:
-    """Extract text per page. Index 0 is page 1."""
+    """Extract and sanitise text per page. Index 0 is page 1.
+
+    Sanitising happens here, before splitting, so chunk text, char offsets and
+    citation quotes all refer to the same page text.
+    """
     reader = PdfReader(file_path)
-    return [(page.extract_text() or "") for page in reader.pages]
+    return [sanitize_page_text(page.extract_text() or "") for page in reader.pages]
 
 
 def build_page_chunks(pages: List[str]) -> List[dict]:
@@ -180,22 +219,20 @@ def build_page_chunks(pages: List[str]) -> List[dict]:
 
 async def index_document(session_db: AsyncSession, document: Document, file_path: str) -> str:
     """(Re)build a document's chunks from its PDF. Returns the joined page text."""
-    from hybrid_search import embed_chunks  # avoid circular import
-
     pages = extract_pages(file_path)
     pieces = build_page_chunks(pages)
     if not pieces:
-        raise ValueError("PDF has no extractable text; please upload a PDF with text content")
+        raise UnreadablePDFError("PDF has no extractable text; please upload a PDF with text content")
 
     # Embed before deleting anything so a failed re-ingest keeps the old chunks.
-    embeddings = await asyncio.to_thread(embed_chunks, [p["content"] for p in pieces])
-    if len(embeddings) != len(pieces):
+    vectors = await embeddings.aembed_texts([p["content"] for p in pieces])
+    if len(vectors) != len(pieces):
         raise RuntimeError(
-            f"Embedding count mismatch: {len(embeddings)} vectors for {len(pieces)} chunks"
+            f"Embedding count mismatch: {len(vectors)} vectors for {len(pieces)} chunks"
         )
 
     await session_db.execute(delete(Chunk).where(Chunk.document_id == document.id))
-    for piece, embedding in zip(pieces, embeddings):
+    for piece, embedding in zip(pieces, vectors):
         session_db.add(Chunk(document_id=document.id, embedding=embedding, **piece))
     document.page_count = len(pages)
     session_db.add(document)
@@ -210,7 +247,7 @@ async def generate_new_summary(text: str) -> str:
     prompt = (
         "Summarize the following document concisely, highlighting key points, dates, "
         "decisions, and action items:\n\n"
-        f"{text[:SUMMARY_MAX_CHARS]}\n\n"
+        f"{sanitize_page_text(text)[:SUMMARY_MAX_CHARS]}\n\n"
         "Provide a clear, structured summary."
     )
     return llm_text(get_llm().invoke(prompt))
@@ -379,7 +416,6 @@ async def chat_with_documents(
     """
     Chat with documents using RAG. Returns (answer, conversation_id, citations).
     """
-    print(f"[*] chat_with_documents called for session {session_id}, query: '{query}'")
 
     if user_id is None:
         raise ValueError("user_id is required to persist a conversation")
@@ -409,7 +445,7 @@ async def chat_with_documents(
         from hybrid_search import hybrid_retrieve
 
         chunks = await hybrid_retrieve(session_db, session_id, query)
-        print(f"[OK] Found {len(chunks)} relevant chunks")
+        logger.info("Retrieved %d chunks for session %s", len(chunks), session_id)
         if not chunks:
             answer = NO_RELEVANT_ANSWER
         else:

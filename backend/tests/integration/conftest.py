@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
-from config import EMBEDDING_DIM
+from embeddings import EMBEDDING_DIM
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -31,7 +31,7 @@ def _same_database(a: str, b: str) -> bool:
 
 
 def unit_vector(*weights: tuple[int, float]) -> list[float]:
-    """1024-dim vector with the given (index, value) entries, zero elsewhere."""
+    """EMBEDDING_DIM-sized vector with the given (index, value) entries, zero elsewhere."""
     vector = [0.0] * EMBEDDING_DIM
     for index, value in weights:
         vector[index] = value

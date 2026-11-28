@@ -17,7 +17,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlmodel import SQLModel
 
-from config import EMBEDDING_DIM
+from embeddings import EMBEDDING_DIM
 import models  # noqa: F401 - register all SQLModel tables before create_all
 
 
@@ -100,11 +100,16 @@ class Migration:
         if current_type == target:
             return
         if current_type.startswith("vector"):
-            raise RuntimeError(
-                f"chunk.embedding is {current_type}, expected {target}. Those vectors came from a "
-                "different model; clear them (UPDATE chunk SET embedding = NULL), drop the column, "
-                "re-run this migration, then run reingest.py --all."
+            # Vectors from another model are meaningless for the new one: drop them all.
+            cleared = (
+                await self.run("SELECT count(*) FROM chunk WHERE embedding IS NOT NULL")
+            ).scalar_one()
+            await self.run(f"ALTER TABLE chunk ALTER COLUMN embedding TYPE {target} USING NULL")
+            self.changed(
+                f"changed chunk.embedding {current_type} -> {target} "
+                f"({cleared} embeddings set to NULL)"
             )
+            return
 
         await self.run("ALTER TABLE chunk DROP COLUMN IF EXISTS embedding_vec")
         await self.run(f"ALTER TABLE chunk ADD COLUMN embedding_vec {target}")
@@ -190,14 +195,18 @@ async def run_migration(target_engine: Optional[AsyncEngine] = None) -> List[str
         missing_pages = (
             await m.run("SELECT count(*) FROM chunk WHERE page_number IS NULL")
         ).scalar_one()
+        missing_embeddings = (
+            await m.run("SELECT count(*) FROM chunk WHERE embedding IS NULL")
+        ).scalar_one()
 
     if m.changes:
         print(f"Migration completed: {len(m.changes)} change(s).")
     else:
         print("No changes needed; schema is up to date.")
-    if missing_pages:
+    if missing_pages or missing_embeddings:
         print(
-            f"{missing_pages} chunk(s) have no page number: run `python reingest.py --all`."
+            f"{missing_pages} chunk(s) have no page number and {missing_embeddings} have no "
+            "embedding: run `python reingest.py --all`."
         )
     return m.changes
 

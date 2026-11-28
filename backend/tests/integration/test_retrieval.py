@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import text
 
+import embeddings
 import hybrid_search
 import service
 from models import Chunk
@@ -88,7 +89,7 @@ async def test_hybrid_retrieve_end_to_end(seed, pg_sessions, monkeypatch):
         (2, "The Falcon budget approval happened in March.", unit_vector((1, 1.0))),
         (3, "Completely unrelated appendix.", unit_vector((2, 1.0))),
     ])
-    monkeypatch.setattr(hybrid_search, "embed_query", lambda q: unit_vector((0, 1.0)))
+    monkeypatch.setattr(embeddings, "embed_query", lambda q: unit_vector((0, 1.0)))
     monkeypatch.setattr(service, "get_llm", lambda: KeywordReranker("budget"))
 
     async with pg_sessions() as db:

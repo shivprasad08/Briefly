@@ -12,11 +12,17 @@ RUN apt-get update && apt-get install -y \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Download the local embedding model at build time (cached in /app/.models, the
+# same path embeddings.py uses), so containers never fetch it on startup.
+ARG EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
+ENV EMBEDDING_MODEL=${EMBEDDING_MODEL}
+RUN python -c "import os; from fastembed import TextEmbedding; TextEmbedding(os.environ['EMBEDDING_MODEL'], cache_dir='/app/.models')"
+
 # Copy application code
 COPY . .
 
 # Create directories for storage
-RUN mkdir -p storage faiss_indexes
+RUN mkdir -p storage
 
 # Expose port
 EXPOSE 8000

@@ -65,6 +65,7 @@ out/
 
 # Generated
 backend/storage/
+backend/.models/
 backend/backend/
 **/faiss_indexes/
 *.db
