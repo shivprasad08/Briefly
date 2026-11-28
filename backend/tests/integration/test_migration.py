@@ -4,7 +4,7 @@ import os
 import pytest
 from sqlalchemy import text
 
-from config import EMBEDDING_DIM
+from embeddings import EMBEDDING_DIM
 from migrate_db import column_info, run_migration
 
 pytestmark = [
@@ -84,7 +84,10 @@ async def test_migrates_old_schema_then_is_idempotent(pg_engine, capsys):
     changes = await run_migration(pg_engine)
     first_output = capsys.readouterr().out
 
-    assert any("converted chunk.embedding text -> vector(1024) (2 converted, 2 invalid" in c for c in changes)
+    assert any(
+        f"converted chunk.embedding text -> vector({EMBEDDING_DIM}) (2 converted, 2 invalid" in c
+        for c in changes
+    )
     assert "made chunk.tsv a generated tsvector column" in changes
     for expected in (
         "added chunk.page_number INTEGER",
@@ -101,10 +104,10 @@ async def test_migrates_old_schema_then_is_idempotent(pg_engine, capsys):
         "created table passwordresettoken",
     ):
         assert expected in changes, expected
-    assert "5 chunk(s) have no page number" in first_output
+    assert "5 chunk(s) have no page number and 3 have no embedding" in first_output
 
     async with pg_engine.connect() as conn:
-        assert (await column_info(conn, "chunk", "embedding"))[0] == "vector(1024)"
+        assert (await column_info(conn, "chunk", "embedding"))[0] == f"vector({EMBEDDING_DIM})"
         assert (await column_info(conn, "chunk", "tsv"))[:2] == ("tsvector", True)
         assert (await column_info(conn, "document", "file_path"))[2] is False  # nullable
         rows = (await conn.execute(text(
@@ -137,3 +140,54 @@ async def test_fresh_database_has_no_reingest_hint(migrated_engine, capsys):
     output = capsys.readouterr().out
     assert "No changes needed" in output
     assert "reingest" not in output
+
+
+async def test_dimension_change_resizes_column_and_clears_embeddings(migrated_engine, capsys):
+    """A 1024-dim column (the previous API model size) is resized to EMBEDDING_DIM and its vectors NULLed."""
+    assert EMBEDDING_DIM != 1024
+    old = json.dumps([0.5] * 1024)
+    async with migrated_engine.begin() as conn:
+        await conn.execute(text("ALTER TABLE chunk ALTER COLUMN embedding TYPE vector(1024) USING NULL"))
+        await conn.execute(text("""INSERT INTO "user" (email, hashed_password, oauth_provider, is_active, created_at)
+                                   VALUES ('dim@example.com', 'h', 'local', true, now())"""))
+        await conn.execute(text("INSERT INTO session (user_id, name, created_at) VALUES (1, 's', now())"))
+        await conn.execute(text(
+            "INSERT INTO document (session_id, filename, upload_timestamp) VALUES (1, 'old.pdf', now())"
+        ))
+        for content in ("First old chunk about budgets.", "Second old chunk."):
+            await conn.execute(
+                text("INSERT INTO chunk (document_id, content, page_number, embedding) "
+                     "VALUES (1, :c, 1, CAST(:e AS vector))"),
+                {"c": content, "e": old},
+            )
+    capsys.readouterr()
+
+    changes = await run_migration(migrated_engine)
+    output = capsys.readouterr().out
+
+    assert changes == [
+        f"changed chunk.embedding vector(1024) -> vector({EMBEDDING_DIM}) (2 embeddings set to NULL)"
+    ]
+    assert "0 chunk(s) have no page number and 2 have no embedding: run `python reingest.py --all`." in output
+    async with migrated_engine.connect() as conn:
+        assert (await column_info(conn, "chunk", "embedding"))[0] == f"vector({EMBEDDING_DIM})"
+        rows = (await conn.execute(text(
+            "SELECT embedding IS NULL, tsv @@ to_tsquery('english', 'budget') FROM chunk ORDER BY id"
+        ))).all()
+    assert [r[0] for r in rows] == [True, True]  # all vectors cleared
+    assert [r[1] for r in rows] == [True, False]  # text and tsv untouched
+
+    # Idempotent: nothing left to change.
+    assert await run_migration(migrated_engine) == []
+    assert "No changes needed" in capsys.readouterr().out
+
+
+async def test_sparse_still_finds_chunks_without_embeddings(seed, pg_sessions):
+    import hybrid_search
+
+    seeded = await seed([(1, "Marketing funding increased sharply.", None)])
+    async with pg_sessions() as db:
+        dense = await hybrid_search.dense_retrieve(db, seeded.session_id, [0.1] * EMBEDDING_DIM)
+        sparse = await hybrid_search.sparse_retrieve(db, seeded.session_id, "marketing funding")
+    assert dense == []
+    assert [c.content for c in sparse] == ["Marketing funding increased sharply."]

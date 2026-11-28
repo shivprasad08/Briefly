@@ -1,6 +1,6 @@
-import asyncio
-import os
 import hashlib
+import logging
+import os
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,11 +13,12 @@ from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
-from sqlalchemy import update
+from sqlalchemy import delete, update
 from models import (
     User,
     Session as DBSession,
     Document,
+    Chunk,
     ChatMessage,
     RefreshToken,
     Conversation,
@@ -26,7 +27,8 @@ from models import (
     PasswordResetToken,
 )
 from database import init_db, get_session, close_db, require_postgres
-from hybrid_search import EmbeddingServiceError, probe_embedding_dimension
+from embeddings import EmbeddingUnavailableError
+from service import UnreadablePDFError
 from service import (
     absolute_storage_path,
     chat_with_documents,
@@ -48,6 +50,33 @@ from google.auth.transport import requests as google_requests
 
 
 # Lifespan startup
+logger = logging.getLogger("briefly.api")
+
+UPLOAD_FAILED_MESSAGE = "Couldn't process this PDF. Please try again or use another file."
+CHAT_FAILED_MESSAGE = "Something went wrong answering this question."
+
+
+async def discard_failed_upload(session: AsyncSession, document_id: int, file_path: Path) -> None:
+    """Remove every trace of a failed upload: chunks, Document row and stored file.
+
+    The session may be in a failed transaction (e.g. a DB error during flush), so
+    roll back first. Cleanup problems are logged, never raised over the real error.
+    """
+    try:
+        await session.rollback()
+        await session.execute(delete(Chunk).where(Chunk.document_id == document_id))
+        await session.execute(delete(Document).where(Document.id == document_id))
+        await session.commit()
+    except Exception:
+        logger.exception("Could not delete rows for failed upload %s", document_id)
+        await session.rollback()
+    finally:
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not delete file for failed upload %s", document_id)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize database on startup."""
@@ -59,10 +88,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[!] Startup failed: {e}")
         raise
-    # Log the live embedding size once, without delaying startup.
-    probe_task = asyncio.create_task(asyncio.to_thread(probe_embedding_dimension))
     yield
-    probe_task.cancel()
     print("[*] FastAPI shutdown...")
     await close_db()
 
@@ -870,22 +896,15 @@ async def upload_document(
     try:
         await ingest_pdf(session_id, str(file_path), session, document_id)
     except Exception as e:
-        # Cleanup file and document record on error
-        await session.rollback()
-        failed_doc = await session.get(Document, document_id)
-        if failed_doc is not None:
-            await session.delete(failed_doc)
-            await session.commit()
-        file_path.unlink(missing_ok=True)
-        if isinstance(e, EmbeddingServiceError):
-            print(f"[!] Ingestion failed (embeddings): {e}")
-            raise HTTPException(status_code=502, detail=str(e))
-        if isinstance(e, ValueError):
+        await discard_failed_upload(session, document_id, file_path)
+        if isinstance(e, EmbeddingUnavailableError):
+            logger.warning("Upload failed for document %s: %s", document_id, e)
+            raise HTTPException(status_code=503, detail=str(e))
+        if isinstance(e, UnreadablePDFError):
             raise HTTPException(status_code=400, detail=str(e))
-        import traceback
-        print(f"[!] Ingestion error: {str(e)}")
-        print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=f"Ingestion failed: {str(e)}")
+        # Never echo exception text: DB errors include SQL, document text and vectors.
+        logger.exception("Upload failed for document %s", document_id)
+        raise HTTPException(status_code=500, detail=UPLOAD_FAILED_MESSAGE)
     
     return {
         "filename": filename,
@@ -959,7 +978,7 @@ async def chat(
     session: AsyncSession = Depends(get_session),
 ):
     """Chat with documents in a session."""
-    print(f"[*] Chat request - Session: {session_id}, Query: {request.query}")
+    logger.info("Chat request for session %s", session_id)
     
     # Validate session exists and belongs to user
     query = select(DBSession).where(
@@ -978,7 +997,6 @@ async def chat(
                 request.conversation_id, current_user, session
             )
             conversation_uuid = conversation.id
-        print("[*] Calling chat_with_documents...")
         response, conversation_id, citations = await chat_with_documents(
             session_id,
             request.query,
@@ -986,7 +1004,6 @@ async def chat(
             current_user.id,
             conversation_uuid,
         )
-        print(f"[OK] Chat response generated: {response[:100]}...")
         return {
             "response": response,
             "conversation_id": str(conversation_id),
@@ -994,15 +1011,14 @@ async def chat(
         }
     except HTTPException:
         raise
-    except EmbeddingServiceError as e:
+    except EmbeddingUnavailableError as e:
         await session.rollback()
-        print(f"[!] Chat failed (embeddings): {e}")
-        raise HTTPException(status_code=502, detail=str(e))
-    except Exception as e:
-        import traceback
-        print(f"[!] Chat error: {str(e)}")
-        print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
+        logger.warning("Chat failed for session %s: %s", session_id, e)
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception:
+        await session.rollback()
+        logger.exception("Chat failed for session %s", session_id)
+        raise HTTPException(status_code=500, detail=CHAT_FAILED_MESSAGE)
 
 
 @app.get("/sessions/{session_id}/messages", response_model=list[MessageResponse])

@@ -1,4 +1,4 @@
-"""End-to-end API tests for ingest, chat and file serving (Mistral and Groq mocked)."""
+"""End-to-end API tests for ingest, chat and file serving (embeddings and Groq mocked)."""
 import asyncio
 from types import SimpleNamespace
 
@@ -9,7 +9,7 @@ import hybrid_search
 import main
 import service
 from auth import create_access_token, get_password_hash
-from config import EMBEDDING_DIM
+from embeddings import EMBEDDING_DIM
 from database import async_session
 from models import Chunk, ConversationMessage, Document, Session as DBSession, User
 
@@ -55,6 +55,55 @@ def make_pdf(pages: list[list[str]]) -> bytes:
         out += b"%010d 00000 n \n" % offsets[num]
     out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (total, xref)
     return bytes(out)
+
+
+def make_cmap_pdf(lines: list[bytes], to_unicode: dict[int, int]) -> bytes:
+    """One-page PDF whose font has a /ToUnicode CMap, like real-world PDFs.
+
+    Mapping a byte code to 0x0000 makes pypdf extract a genuine NUL character;
+    mapping one to 0xFB01 yields the "fi" ligature. Lines are raw string bytes.
+    """
+    cmap = (
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+        "/CMapName /Custom def /CMapType 2 def\n"
+        "1 begincodespacerange <00> <FF> endcodespacerange\n"
+        f"{len(to_unicode)} beginbfchar\n"
+        + "".join(f"<{code:02X}> <{uni:04X}>\n" for code, uni in to_unicode.items())
+        + "endbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end"
+    ).encode()
+    ops = [b"BT", b"/F1 10 Tf", b"12 TL", b"40 800 Td"]
+    for line in lines:
+        escaped = line.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+        ops += [b"(" + escaped + b") Tj", b"T*"]
+    ops.append(b"ET")
+    stream = b"\n".join(ops)
+    objects = {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+        3: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>",
+        4: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] "
+           b"/Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>",
+        5: b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        6: b"<< /Length %d >>\nstream\n" % len(cmap) + cmap + b"\nendstream",
+    }
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for num in sorted(objects):
+        offsets[num] = len(out)
+        out += b"%d 0 obj\n" % num + objects[num] + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 7\n0000000000 65535 f \n"
+    out += b"".join(b"%010d 00000 n \n" % offsets[num] for num in range(1, 7))
+    out += b"trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
+    return bytes(out)
+
+
+# Byte codes used by NUL_PDF_LINES: 0x80 -> "fi" ligature, 0x81 -> NUL, 0x82 -> U+0001.
+NUL_CMAP = {0x80: 0xFB01, 0x81: 0x0000, 0x82: 0x0001}
+NUL_PDF_LINES = [
+    b"The \x80nal budget\x81 of 2 million euros was approved in March.",
+    b"Spending\x81\x82 is reviewed quarterly by the \x80nance team.",
+]
 
 
 class FakeLLM:
@@ -117,11 +166,8 @@ def create_session_with_chunks(user_id: int, chunks: list[tuple[int, str]]) -> S
 
 @pytest.fixture
 def mocked_services(monkeypatch, tmp_path):
-    """Isolate storage and replace Mistral + Groq."""
+    """Isolate storage and replace Groq (embeddings are faked by conftest)."""
     monkeypatch.setattr(service, "STORAGE_DIR", tmp_path)
-    monkeypatch.setattr(
-        hybrid_search, "embed_chunks", lambda texts: [[0.01] * EMBEDDING_DIM for _ in texts]
-    )
     llm = FakeLLM("A short summary.")
     monkeypatch.setattr(service, "get_llm", lambda: llm)
     return SimpleNamespace(storage=tmp_path, llm=llm)

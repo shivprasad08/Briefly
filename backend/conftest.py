@@ -51,9 +51,8 @@ async def close_test_db() -> None:
 database.init_db = init_test_db
 main.init_db = init_test_db
 main.close_db = close_test_db
-# Unit tests run on SQLite and must never call Mistral at startup.
+# Unit tests run on SQLite.
 main.require_postgres = lambda *args, **kwargs: None
-main.probe_embedding_dimension = lambda: None
 
 
 async def _clear_database() -> None:
@@ -71,6 +70,33 @@ async def _clear_database() -> None:
         ):
             await session.execute(delete(model))
         await session.commit()
+
+
+def fake_vector(text: str) -> list[float]:
+    """Deterministic, non-zero stand-in for a real embedding."""
+    import zlib
+
+    from embeddings import EMBEDDING_DIM
+
+    vector = [0.0] * EMBEDDING_DIM
+    vector[0] = 0.01
+    vector[zlib.crc32(text.encode()) % EMBEDDING_DIM] += 1.0
+    return vector
+
+
+@pytest.fixture(autouse=True)
+def fake_local_embeddings(request, monkeypatch):
+    """Unit and postgres tests never download or load the real model (slow tests do)."""
+    if request.node.get_closest_marker("slow"):
+        return
+    import embeddings
+
+    def blocked(*args, **kwargs):
+        raise AssertionError("tests must not load the real embedding model; mark them slow")
+
+    monkeypatch.setattr(embeddings, "_create_model", blocked)
+    monkeypatch.setattr(embeddings, "embed_texts", lambda texts: [fake_vector(t) for t in texts])
+    monkeypatch.setattr(embeddings, "embed_query", fake_vector)
 
 
 @pytest.fixture

@@ -1,0 +1,11 @@
+.env
+.models/
+storage/
+backend/
+faiss_indexes/
+venv/
+venv2/
+__pycache__/
+*.pyc
+.pytest_cache/
+.pytest.sqlite3

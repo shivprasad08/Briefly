@@ -2,150 +2,23 @@ import asyncio
 import json
 import logging
 import re
-import threading
 import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-import requests
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
+import embeddings
 from config import (
     CANDIDATE_COUNT,
-    EMBEDDING_BATCH_SIZE,
-    EMBEDDING_DIM,
-    EMBEDDING_MODEL,
     ENABLE_SPARSE,
     FINAL_TOP_N,
-    MISTRAL_API_KEY,
-    MISTRAL_MAX_ATTEMPTS,
-    MISTRAL_MIN_INTERVAL_SECONDS,
     RRF_K,
 )
 from models import Chunk, Document
 
 logger = logging.getLogger(__name__)
-
-MISTRAL_EMBEDDINGS_URL = "https://api.mistral.ai/v1/embeddings"
-
-# ---------- Embedding ----------
-
-
-class EmbeddingServiceError(RuntimeError):
-    """Mistral could not produce embeddings. The message is safe to show users."""
-
-
-class MistralAuthError(EmbeddingServiceError):
-    def __init__(self, message: str = "Mistral API key is invalid or has no active plan"):
-        super().__init__(message)
-
-
-_rate_lock = threading.Lock()
-_last_request_at = 0.0
-# Indirection so tests can fake the clock without touching the global time module.
-_sleep = time.sleep
-_monotonic = time.monotonic
-
-
-def _wait_for_rate_slot() -> None:
-    """Keep at least MISTRAL_MIN_INTERVAL_SECONDS between requests (process-wide)."""
-    global _last_request_at
-    with _rate_lock:
-        wait = _last_request_at + MISTRAL_MIN_INTERVAL_SECONDS - _monotonic()
-        if wait > 0:
-            _sleep(wait)
-        _last_request_at = _monotonic()
-
-
-def _retry_after_seconds(response: requests.Response, attempt: int) -> float:
-    header = response.headers.get("Retry-After")
-    if header:
-        try:
-            return max(0.0, float(header))
-        except ValueError:
-            try:
-                retry_at = parsedate_to_datetime(header)
-                return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
-            except (TypeError, ValueError):
-                pass
-    return float(2 ** attempt)  # 1, 2, 4, 8 s
-
-
-def _post_embeddings(headers: dict, payload: dict) -> dict:
-    """POST one batch, spacing requests and retrying 429s with backoff."""
-    for attempt in range(MISTRAL_MAX_ATTEMPTS):
-        _wait_for_rate_slot()
-        try:
-            response = requests.post(MISTRAL_EMBEDDINGS_URL, headers=headers, json=payload, timeout=60)
-        except requests.RequestException as exc:
-            raise EmbeddingServiceError(f"Could not reach the Mistral embeddings API: {exc}") from exc
-
-        if response.status_code in (401, 402, 403):
-            raise MistralAuthError()
-        if response.status_code == 429:
-            if attempt == MISTRAL_MAX_ATTEMPTS - 1:
-                break
-            delay = _retry_after_seconds(response, attempt)
-            logger.warning("Mistral rate limit hit; retrying in %.1fs (attempt %d)", delay, attempt + 1)
-            _sleep(delay)
-            continue
-        if response.status_code >= 400:
-            raise EmbeddingServiceError(
-                f"Mistral embeddings API returned HTTP {response.status_code}"
-            )
-        return response.json()
-    raise EmbeddingServiceError(
-        f"Mistral rate limit still exceeded after {MISTRAL_MAX_ATTEMPTS} attempts; try again shortly"
-    )
-
-
-def probe_embedding_dimension() -> Optional[int]:
-    """One live embedding call at startup; logs the vector size (never raises)."""
-    if not MISTRAL_API_KEY:
-        print("[!] MISTRAL_API_KEY not set; uploads and chat will fail until it is.")
-        return None
-    try:
-        headers = {"Authorization": f"Bearer {MISTRAL_API_KEY}", "Content-Type": "application/json"}
-        data = _post_embeddings(headers, {"model": EMBEDDING_MODEL, "input": ["dimension check"]})
-        dim = len(data["data"][0]["embedding"])
-    except Exception as exc:
-        print(f"[!] Mistral embedding check failed: {exc}")
-        return None
-    status = "OK" if dim == EMBEDDING_DIM else f"MISMATCH, column expects {EMBEDDING_DIM}"
-    print(f"[OK] {EMBEDDING_MODEL} embedding size: {dim} ({status})")
-    return dim
-
-
-def embed_query(query: str) -> List[float]:
-    """Get embedding vector from Mistral embedding API."""
-    res = embed_chunks([query])
-    return res[0] if res else []
-
-
-def embed_chunks(chunks: List[str]) -> List[List[float]]:
-    """Get embedding vectors for a list of strings, batching requests."""
-    if not chunks:
-        return []
-    if not MISTRAL_API_KEY:
-        raise MistralAuthError("MISTRAL_API_KEY is not configured. Set it in backend/.env.")
-    headers = {"Authorization": f"Bearer {MISTRAL_API_KEY}", "Content-Type": "application/json"}
-    vectors: List[List[float]] = []
-    for start in range(0, len(chunks), EMBEDDING_BATCH_SIZE):
-        batch = chunks[start:start + EMBEDDING_BATCH_SIZE]
-        payload = {"model": EMBEDDING_MODEL, "input": batch}
-        data = sorted(_post_embeddings(headers, payload)["data"], key=lambda item: item.get("index", 0))
-        for item in data:
-            vector = item["embedding"]
-            if len(vector) != EMBEDDING_DIM:
-                raise EmbeddingServiceError(
-                    f"{EMBEDDING_MODEL} returned a {len(vector)}-dim vector; "
-                    f"the chunk.embedding column expects {EMBEDDING_DIM}."
-                )
-            vectors.append(vector)
-    return vectors
 
 # ---------- Retrieval ----------
 
@@ -301,7 +174,7 @@ def rerank_chunks(query: str, chunks: List[Chunk], top_n: int = 5) -> List[Chunk
 async def hybrid_retrieve(session: AsyncSession, session_id: int, query: str) -> List[Chunk]:
     """Perform hybrid retrieval and optional reranking, returning final Chunk list."""
     start = time.time()
-    query_vec = await asyncio.to_thread(embed_query, query)
+    query_vec = await embeddings.aembed_query(query)
     logger.info("Embedding latency: %.2f s", time.time() - start)
 
     dense = await dense_retrieve(session, session_id, query_vec, top_k=50)

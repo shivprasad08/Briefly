@@ -44,13 +44,10 @@ if not STORAGE_DIR.is_absolute():
     STORAGE_DIR = BACKEND_DIR / STORAGE_DIR
 STORAGE_DIR = STORAGE_DIR.resolve()
 
-# Embeddings (Mistral). mistral-embed returns 1024-dimensional vectors.
-EMBEDDING_MODEL = "mistral-embed"
-EMBEDDING_DIM = 1024
-EMBEDDING_BATCH_SIZE = 32
-# Free plan allows ~1 request/second; space requests and retry 429s.
-MISTRAL_MIN_INTERVAL_SECONDS = float(os.getenv("MISTRAL_MIN_INTERVAL_SECONDS", "1.1"))
-MISTRAL_MAX_ATTEMPTS = 5
+# Embeddings run locally (fastembed / ONNX). The vector size comes from the
+# model (see embeddings.EMBEDDING_DIM). Changing the model needs migrate_db.py
+# followed by reingest.py --all.
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5").strip()
 
 # Chunking
 CHUNK_SIZE = 1000
@@ -65,8 +62,5 @@ ENABLE_SPARSE = os.getenv("ENABLE_SPARSE", "true").lower() == "true"
 RRF_K = int(os.getenv("RRF_K", "60"))
 CANDIDATE_COUNT = int(os.getenv("CANDIDATE_COUNT", "20"))
 FINAL_TOP_N = int(os.getenv("FINAL_TOP_N", "5"))
-
-# External services
-MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY")
 
 print("[OK] Environment configured successfully")

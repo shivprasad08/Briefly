@@ -7,7 +7,7 @@ from sqlalchemy import Column, Computed, Enum as SAEnum, ForeignKey, JSON, Text
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlmodel import SQLModel, Field, Relationship
 
-from config import EMBEDDING_DIM
+from embeddings import EMBEDDING_DIM
 
 
 class User(SQLModel, table=True):
@@ -116,7 +116,7 @@ class Chunk(SQLModel, table=True):
     # Character offsets of `content` within that page's extracted text.
     char_start: Optional[int] = Field(default=None)
     char_end: Optional[int] = Field(default=None)
-    # mistral-embed vector (pgvector).
+    # Local fastembed vector (pgvector); size comes from EMBEDDING_MODEL.
     embedding: Optional[List[float]] = Field(
         default=None, sa_column=Column(Vector(EMBEDDING_DIM), nullable=True)
     )

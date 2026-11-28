@@ -3,20 +3,23 @@
     python reingest.py --session 12
     python reingest.py --all
 
-Summaries are left untouched. A document whose PDF can't be found or whose
-embedding call fails keeps its existing chunks.
+Embeddings come from the local model (embeddings.py). Summaries are left
+untouched. A document whose PDF can't be found or can't be embedded keeps its
+existing chunks.
 """
 import argparse
 import asyncio
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from sqlalchemy import func
 from sqlmodel import select
 
 from database import async_session
-from models import Document
+from models import Chunk, Document
 from service import index_document, resolve_document_path
 
 
@@ -40,6 +43,7 @@ async def reingest(session_id: int | None) -> int:
                 print(f"[skip] {label}: PDF not found (file_path={document.file_path!r})")
                 failures += 1
                 continue
+            started = time.perf_counter()
             try:
                 await index_document(db, document, str(path))
             except Exception as exc:  # keep going with the other documents
@@ -47,7 +51,13 @@ async def reingest(session_id: int | None) -> int:
                 print(f"[fail] {label}: {exc}")
                 failures += 1
                 continue
-            print(f"[ok]   {label}: {document.page_count} pages")
+            seconds = time.perf_counter() - started
+            chunk_count = (
+                await db.execute(select(func.count(Chunk.id)).where(Chunk.document_id == document_id))
+            ).scalar_one()
+            print(
+                f"[ok]   {label}: {document.page_count} pages, {chunk_count} chunks, {seconds:.1f}s"
+            )
     return failures
 
 
