@@ -1,25 +1,15 @@
-from unittest.mock import MagicMock
+import os
 
 import pytest
 
-import service
-from hybrid_search import parse_rerank_scores, reciprocal_rank_fusion, rerank_chunks
+import reranker
+from hybrid_search import reciprocal_rank_fusion
 from models import Chunk
 
 
 @pytest.fixture
 def mock_chunks():
-    # Database ids deliberately differ from the 1-based snippet numbers.
     return [Chunk(id=100 + i, document_id=1, content=f"Chunk {i} content") for i in range(1, 11)]
-
-
-def fake_llm(content=None, error=None):
-    llm = MagicMock()
-    if error is not None:
-        llm.invoke.side_effect = error
-    else:
-        llm.invoke.return_value = MagicMock(content=content)
-    return llm
 
 
 def test_reciprocal_rank_fusion(mock_chunks):
@@ -34,52 +24,75 @@ def test_reciprocal_rank_fusion(mock_chunks):
     assert set(fused_ids[:2]) == {104, 105}
 
 
-def test_rerank_maps_snippet_numbers_to_chunks(monkeypatch, mock_chunks):
-    llm = fake_llm('[{"id": 1, "score": 9.5}, {"id": 2, "score": 2.0}, {"id": 3, "score": 8.0}]')
-    monkeypatch.setattr(service, "get_llm", lambda: llm)
+# ---------- local reranker (cross-encoder mocked) ----------
 
-    reranked = rerank_chunks("test query", mock_chunks[:3], top_n=2)
+def test_rerank_orders_by_score_and_keeps_top_n(monkeypatch, mock_chunks):
+    scores = {"Chunk 1 content": 0.1, "Chunk 2 content": 3.0, "Chunk 3 content": 1.5}
+    seen = []
 
-    assert [c.id for c in reranked] == [101, 103]
-    prompt = llm.invoke.call_args.args[0]
-    assert "[1] Chunk 1 content" in prompt and "[3] Chunk 3 content" in prompt
+    def fake_scores(query, passages):
+        seen.append((query, list(passages)))
+        return [scores[p] for p in passages]
 
+    monkeypatch.setattr(reranker, "score_passages", fake_scores)
 
-def test_rerank_handles_code_fences_and_extra_text(monkeypatch, mock_chunks):
-    raw = 'Here you go:\n```json\n[{"id": "2", "score": "7"}, {"id": 1, "score": 3}]\n```'
-    monkeypatch.setattr(service, "get_llm", lambda: fake_llm(raw))
+    reranked = reranker.rerank("which chunk?", mock_chunks[:3], top_n=2)
 
-    reranked = rerank_chunks("q", mock_chunks[:3], top_n=3)
-
-    # Snippet 3 was unscored: it sinks below the scored ones.
-    assert [c.id for c in reranked] == [102, 101, 103]
+    assert [c.id for c in reranked] == [102, 103]
+    assert seen == [("which chunk?", ["Chunk 1 content", "Chunk 2 content", "Chunk 3 content"])]
 
 
-@pytest.mark.parametrize(
-    "raw",
-    [
-        "not json at all",
-        '{"id": 1, "score": 5}',  # object, not a list
-        '[{"id": 99, "score": 5}]',  # unknown snippet numbers only
-        '[{"score": 5}, "junk", 3]',
-        "",
-    ],
-)
-def test_rerank_falls_back_to_rrf_order_on_bad_json(monkeypatch, mock_chunks, raw):
-    monkeypatch.setattr(service, "get_llm", lambda: fake_llm(raw))
+def test_rerank_ties_keep_rrf_order(monkeypatch, mock_chunks):
+    monkeypatch.setattr(reranker, "score_passages", lambda q, passages: [1.0] * len(passages))
 
-    reranked = rerank_chunks("q", mock_chunks[:6], top_n=4)
-
-    assert [c.id for c in reranked] == [101, 102, 103, 104]
+    assert [c.id for c in reranker.rerank("q", mock_chunks[:5], top_n=3)] == [101, 102, 103]
 
 
-def test_rerank_falls_back_when_llm_errors(monkeypatch, mock_chunks):
-    monkeypatch.setattr(service, "get_llm", lambda: fake_llm(error=RuntimeError("groq down")))
+def test_rerank_falls_back_to_rrf_order_when_the_model_fails(monkeypatch, mock_chunks):
+    def broken(query, passages):
+        raise RuntimeError("onnx exploded")
 
-    reranked = rerank_chunks("q", mock_chunks[:6], top_n=2)
+    monkeypatch.setattr(reranker, "score_passages", broken)
 
-    assert [c.id for c in reranked] == [101, 102]
+    assert [c.id for c in reranker.rerank("q", mock_chunks[:6], top_n=2)] == [101, 102]
 
 
-def test_parse_rerank_scores_accepts_wrapped_list():
-    assert parse_rerank_scores('{"results": [{"id": 2, "score": 4}]}', 3) == {2: 4.0}
+def test_rerank_falls_back_on_wrong_score_count(monkeypatch, mock_chunks):
+    monkeypatch.setattr(reranker, "score_passages", lambda q, passages: [5.0])
+
+    assert [c.id for c in reranker.rerank("q", mock_chunks[:4], top_n=3)] == [101, 102, 103]
+
+
+def test_reranker_none_keeps_rrf_order_without_scoring(monkeypatch, mock_chunks):
+    monkeypatch.setattr(reranker, "RERANKER", "none")
+
+    def never(*args):
+        raise AssertionError("RERANKER=none must not score")
+
+    monkeypatch.setattr(reranker, "score_passages", never)
+
+    assert [c.id for c in reranker.rerank("q", mock_chunks, top_n=6)] == [101, 102, 103, 104, 105, 106]
+
+
+def test_unit_tests_never_load_the_real_cross_encoder():
+    with pytest.raises(AssertionError, match="must not load the real reranker"):
+        reranker._create_model("x", "y")
+
+
+# ---------- real model (downloads ~80 MB once into backend/.models) ----------
+
+@pytest.mark.slow
+@pytest.mark.skipif(os.getenv("RUN_SLOW") != "1", reason="set RUN_SLOW=1 to load the real model")
+def test_real_cross_encoder_puts_the_relevant_passage_first(monkeypatch):
+    monkeypatch.setattr(reranker, "RERANKER", "local")
+    passages = [
+        Chunk(id=1, document_id=1, content="Penguins huddle together to survive the Antarctic winter."),
+        Chunk(id=2, document_id=1, content="The committee approved the project budget of 2 million euros in March."),
+        Chunk(id=3, document_id=1, content="The cafeteria menu changes every Tuesday."),
+    ]
+
+    scores = reranker.score_passages("When was the budget approved?", [c.content for c in passages])
+    ranked = reranker.rerank("When was the budget approved?", passages, top_n=3)
+
+    assert ranked[0].id == 2
+    assert scores[1] > scores[0] + 1 and scores[1] > scores[2] + 1

@@ -180,6 +180,7 @@ async def run_migration(target_engine: Optional[AsyncEngine] = None) -> List[str
         await m.ensure_column("document", "page_count", "INTEGER")
         await m.ensure_column("document", "file_path", "VARCHAR")
         await m.ensure_nullable("document", "file_path")
+        await m.ensure_column("document", "summary_pending", "BOOLEAN DEFAULT FALSE NOT NULL")
 
         # Conversation messages
         await m.ensure_column("messages", "citations", "JSON")

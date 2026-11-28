@@ -16,7 +16,7 @@ from test_rag_pipeline import FakeLLM, create_user, make_pdf, run
 def notebook_env(monkeypatch, tmp_path):
     monkeypatch.setattr(service, "STORAGE_DIR", tmp_path)
     llm = FakeLLM("A short summary.")
-    monkeypatch.setattr(service, "get_llm", lambda: llm)
+    monkeypatch.setattr(service, "get_llm", lambda **_: llm)
 
     async def retrieve_all(db, session_id, query):
         rows = await db.execute(
@@ -67,7 +67,7 @@ def test_upload_response_and_session_summary_fields(client, notebook_env):
     response = upload(client, owner, older["id"])
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body) == {"document_id", "filename", "page_count", "status", "summary_updated"}
+    assert set(body) == {"document_id", "filename", "page_count", "status", "summary_updated", "summary_pending"}
     assert body["page_count"] == 2 and body["filename"] == "report.pdf"
 
     chat_response = client.post(

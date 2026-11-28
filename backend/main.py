@@ -8,9 +8,9 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fastapi import FastAPI, Depends, UploadFile, File, HTTPException, status
+from fastapi import BackgroundTasks, FastAPI, Depends, UploadFile, File, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -53,6 +53,22 @@ from google.auth.transport import requests as google_requests
 
 # Lifespan startup
 logger = logging.getLogger("briefly.api")
+
+# Briefly's own INFO logs (LLM token usage per call, retrieval timings) next to
+# uvicorn's. Third-party request logs stay at WARNING.
+if not logging.getLogger().handlers:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
+for _noisy in ("httpx", "httpcore", "groq", "urllib3", "huggingface_hub"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+
+def llm_busy_response(exc: "service.LLMBusyError") -> JSONResponse:
+    """HTTP 429 with a readable message and the wait, in the body and the header."""
+    return JSONResponse(
+        status_code=429,
+        content={"detail": service.busy_message(exc.retry_after), "retry_after": exc.retry_after},
+        headers={"Retry-After": str(exc.retry_after)},
+    )
 
 UPLOAD_FAILED_MESSAGE = "Couldn't process this PDF. Please try again or use another file."
 CHAT_FAILED_MESSAGE = "Something went wrong answering this question."
@@ -213,6 +229,8 @@ class SessionResponse(BaseModel):
     updated_at: datetime
     document_count: int = 0
     last_question: str | None = None
+    # A document's summary couldn't be written yet (LLM busy); it fills in later.
+    summary_pending: bool = False
 
 
 class ChatRequest(BaseModel):
@@ -241,6 +259,7 @@ class UploadResponse(BaseModel):
     page_count: int | None
     status: str
     summary_updated: bool
+    summary_pending: bool = False
 
 
 class DocumentResponse(BaseModel):
@@ -377,6 +396,16 @@ async def session_responses(db: AsyncSession, sessions: list[DBSession]) -> list
     for sid, content in rows.all():
         last_questions.setdefault(sid, content)
 
+    pending_ids = set(
+        (
+            await db.execute(
+                select(Document.session_id)
+                .where(Document.session_id.in_(ids) & (Document.summary_pending == True))  # noqa: E712
+                .distinct()
+            )
+        ).scalars().all()
+    )
+
     responses = []
     for s in sessions:
         count, latest_upload = doc_stats.get(s.id, (0, None))
@@ -390,6 +419,7 @@ async def session_responses(db: AsyncSession, sessions: list[DBSession]) -> list
                 updated_at=max(activity),
                 document_count=count,
                 last_question=last_questions.get(s.id),
+                summary_pending=s.id in pending_ids,
             )
         )
     return responses
@@ -985,7 +1015,7 @@ async def upload_document(
 
     # Ingest PDF (chunks + embeddings, then summary)
     try:
-        await ingest_pdf(session_id, str(file_path), session, document_id)
+        summary_updated = await ingest_pdf(session_id, str(file_path), session, document_id)
     except Exception as e:
         await discard_failed_upload(session, document_id, file_path)
         if isinstance(e, EmbeddingUnavailableError):
@@ -1003,7 +1033,8 @@ async def upload_document(
         filename=filename,
         page_count=stored.page_count if stored else None,
         status="uploaded",
-        summary_updated=True,
+        summary_updated=summary_updated,
+        summary_pending=not summary_updated,
     )
 
 
@@ -1104,6 +1135,7 @@ async def get_document_file(
 async def chat(
     session_id: int,
     request: ChatRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
@@ -1136,6 +1168,9 @@ async def chat(
             current_user.id,
             conversation_uuid,
         )
+        # The LLM just answered: a good moment to fill a summary that was rate limited.
+        if await service.summary_is_pending(session, session_id):
+            background_tasks.add_task(service.fill_pending_summary, session_id)
         return {
             "response": response,
             "conversation_id": str(conversation_id),
@@ -1143,6 +1178,11 @@ async def chat(
         }
     except HTTPException:
         raise
+    except service.LLMBusyError as e:
+        # Nothing is saved: the question can be asked again once the limit resets.
+        await session.rollback()
+        logger.warning("Chat for session %s rate limited: retry after %ss", session_id, e.retry_after)
+        return llm_busy_response(e)
     except EmbeddingUnavailableError as e:
         await session.rollback()
         logger.warning("Chat failed for session %s: %s", session_id, e)

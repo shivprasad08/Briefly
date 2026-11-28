@@ -169,7 +169,7 @@ def mocked_services(monkeypatch, tmp_path):
     """Isolate storage and replace Groq (embeddings are faked by conftest)."""
     monkeypatch.setattr(service, "STORAGE_DIR", tmp_path)
     llm = FakeLLM("A short summary.")
-    monkeypatch.setattr(service, "get_llm", lambda: llm)
+    monkeypatch.setattr(service, "get_llm", lambda **_: llm)
     return SimpleNamespace(storage=tmp_path, llm=llm)
 
 

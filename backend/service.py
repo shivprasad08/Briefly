@@ -1,6 +1,9 @@
+import asyncio
 import logging
+import math
 import os
 import re
+import time
 import unicodedata
 import uuid
 from datetime import datetime, timedelta
@@ -18,16 +21,22 @@ from sqlmodel import select
 import embeddings
 from citations import build_citations, format_sources
 from config import (
+    ANSWER_MAX_TOKENS,
     BACKEND_DIR,
+    CHAT_SOURCE_CHARS,
     CHUNK_OVERLAP,
     CHUNK_SIZE,
+    FINAL_TOP_N,
     GROQ_API_KEY,
     GROQ_MODEL,
     GROQ_REASONING_EFFORT,
+    LLM_RETRY_MAX_WAIT,
     STORAGE_DIR,
+    SUMMARY_INPUT_CHARS,
+    SUMMARY_MAX_TOKENS,
+    SUMMARY_MAX_WORDS,
 )
 from models import (
-    ChatMessage,
     Chunk,
     Conversation,
     ConversationMessage,
@@ -37,9 +46,7 @@ from models import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Groq on-demand tier has a low TPM limit; trim very large docs before summarizing.
-SUMMARY_MAX_CHARS = 12000  # ~5-6k tokens
+llm_logger = logging.getLogger("briefly.llm")
 
 NO_DOCUMENTS_ANSWER = "No documents uploaded yet. Please upload PDFs first."
 NO_RELEVANT_ANSWER = "I couldn't find relevant information in the documents to answer your question."
@@ -57,8 +64,8 @@ text_splitter = RecursiveCharacterTextSplitter(
 
 # ---------- LLM ----------
 
-def get_llm() -> ChatGroq:
-    """The single Groq chat model used for chat, summaries, refinement and reranking."""
+def get_llm(max_tokens: Optional[int] = None) -> ChatGroq:
+    """The single Groq chat model used for answers and summaries."""
     if not GROQ_API_KEY:
         raise RuntimeError(
             "GROQ_API_KEY not configured. Set it in backend/.env or environment."
@@ -73,10 +80,103 @@ def get_llm() -> ChatGroq:
     return ChatGroq(
         model=GROQ_MODEL,
         temperature=0,
-        max_retries=2,
+        # Rate limits are handled by call_llm (retry once, then tell the user);
+        # the SDK's own backoff would hold a request for up to a minute.
+        max_retries=0,
+        max_tokens=max_tokens,
         groq_api_key=GROQ_API_KEY,
         model_kwargs=model_kwargs,
     )
+
+
+class LLMBusyError(RuntimeError):
+    """Groq rate limit (HTTP 429) that outlasted one short retry."""
+
+    def __init__(self, retry_after: int):
+        self.retry_after = retry_after
+        super().__init__(f"LLM rate limited; retry after {retry_after}s")
+
+
+def busy_message(retry_after: int) -> str:
+    unit = "second" if retry_after == 1 else "seconds"
+    return f"Briefly is busy right now. Try again in {retry_after} {unit}."
+
+
+_RETRY_IN_RE = re.compile(r"try again in\s+((?:\d+(?:\.\d+)?(?:ms|h|m|s))+)", re.IGNORECASE)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
+_UNIT_SECONDS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+DEFAULT_RETRY_AFTER = 30.0
+
+
+def rate_limit_wait(exc: BaseException) -> Optional[float]:
+    """Seconds Groq asks us to wait, or None when exc is not a rate limit (429)."""
+    response = getattr(exc, "response", None)
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None and response is not None:
+        status_code = getattr(response, "status_code", None)
+    if status_code != 429:
+        return None
+    headers = getattr(response, "headers", None) or {}
+    value = headers.get("retry-after") if hasattr(headers, "get") else None
+    if value:
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            pass
+    match = _RETRY_IN_RE.search(str(exc))
+    if match:
+        return sum(float(n) * _UNIT_SECONDS[u] for n, u in _DURATION_PART_RE.findall(match.group(1)))
+    return DEFAULT_RETRY_AFTER
+
+
+def _token_usage(response: Any) -> dict:
+    meta = getattr(response, "response_metadata", None) or {}
+    usage = dict(meta.get("token_usage") or {})
+    if not usage:
+        usage_meta = getattr(response, "usage_metadata", None) or {}
+        usage = {
+            "prompt_tokens": usage_meta.get("input_tokens"),
+            "completion_tokens": usage_meta.get("output_tokens"),
+            "total_tokens": usage_meta.get("total_tokens"),
+        }
+    usage["finish_reason"] = meta.get("finish_reason")
+    return usage
+
+
+async def call_llm(prompt: str, *, purpose: str, max_tokens: int) -> str:
+    """One LLM call, off the event loop, with token logging.
+
+    A 429 is retried once if Groq asks to wait LLM_RETRY_MAX_WAIT seconds or less;
+    otherwise (or if the retry is limited too) LLMBusyError carries the wait.
+    """
+    for attempt in (1, 2):
+        started = time.perf_counter()
+        try:
+            llm = get_llm(max_tokens=max_tokens)
+            response = await asyncio.to_thread(llm.invoke, prompt)
+        except Exception as exc:
+            wait = rate_limit_wait(exc)
+            if wait is None:
+                raise
+            llm_logger.warning(
+                "LLM %s: rate limited (429), retry after %.1fs (attempt %d)", purpose, wait, attempt
+            )
+            if attempt == 1 and wait <= LLM_RETRY_MAX_WAIT:
+                await asyncio.sleep(wait)
+                continue
+            raise LLMBusyError(max(1, math.ceil(wait))) from exc
+        usage = _token_usage(response)
+        llm_logger.info(
+            "LLM %s: prompt=%s completion=%s total=%s tokens, finish=%s, %.1fs",
+            purpose,
+            usage.get("prompt_tokens"),
+            usage.get("completion_tokens"),
+            usage.get("total_tokens"),
+            usage.get("finish_reason"),
+            time.perf_counter() - started,
+        )
+        return llm_text(response)
+    raise AssertionError("unreachable")
 
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -242,67 +342,136 @@ async def index_document(session_db: AsyncSession, document: Document, file_path
 
 # ---------- Summaries ----------
 
-async def generate_new_summary(text: str) -> str:
-    """Generate a summary of newly uploaded PDF using Groq."""
-    prompt = (
-        "Summarize the following document concisely, highlighting key points, dates, "
-        "decisions, and action items:\n\n"
-        f"{sanitize_page_text(text)[:SUMMARY_MAX_CHARS]}\n\n"
-        "Provide a clear, structured summary."
+_ABSTRACT_RE = re.compile(r"\babstract\b", re.IGNORECASE)
+_INTRO_RE = re.compile(r"\b(?:\d+\.?\s*)?introduction\b", re.IGNORECASE)
+SUMMARY_HEAD_CHARS = 1500  # title, authors, first lines
+SUMMARY_SECTION_CHARS = 2500
+
+
+def _merge_ranges(ranges: List[List[int]]) -> List[List[int]]:
+    merged: List[List[int]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def summary_excerpt(text: str, limit: int = SUMMARY_INPUT_CHARS) -> str:
+    """At most `limit` characters for the summary prompt: the opening of the document,
+    then the abstract and the introduction when they can be found, then the next pages."""
+    text = sanitize_page_text(text).strip()
+    if len(text) <= limit:
+        return text
+    window = text[: len(text) // 2]  # headings are searched in the first half only
+    ranges = [[0, min(SUMMARY_HEAD_CHARS, limit)]]
+    for pattern in (_ABSTRACT_RE, _INTRO_RE):
+        match = pattern.search(window, SUMMARY_HEAD_CHARS // 3)
+        if match:
+            ranges.append([match.start(), match.start() + SUMMARY_SECTION_CHARS])
+    merged = _merge_ranges(ranges)
+    # Spend what's left of the budget continuing on from the opening.
+    taken = sum(end - start for start, end in merged)
+    if taken < limit:
+        merged[0][1] += limit - taken
+        merged = _merge_ranges(merged)
+    parts, budget = [], limit
+    for start, end in merged:
+        piece = text[start:min(end, start + budget)]
+        if piece.strip():
+            parts.append(piece.strip())
+        budget -= len(piece)
+        if budget <= 0:
+            break
+    return "\n[...]\n".join(parts)
+
+
+def limit_words(text: str, max_words: int) -> str:
+    """Cut an over-long summary at a sentence end within max_words (a safety net)."""
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    clipped = " ".join(words[:max_words])
+    end = clipped.rfind(".")
+    return clipped[: end + 1] if end > len(clipped) // 2 else clipped + "…"
+
+
+def build_summary_prompt(existing: Optional[str], documents: List[tuple]) -> str:
+    """One prompt that summarizes new documents and merges them into the notebook summary."""
+    blocks = "\n\n".join(f"### {name}\n{excerpt}" for name, excerpt in documents)
+    existing_block = (
+        "Current notebook overview (keep what still matters and merge in the new documents):\n"
+        f"{existing}\n\n"
+        if existing
+        else ""
     )
-    return llm_text(get_llm().invoke(prompt))
+    return (
+        "Write a short overview of a notebook of documents for someone about to ask questions about them.\n"
+        f"Use at most {SUMMARY_MAX_WORDS} words of plain prose: what the documents are, their main "
+        "points, and key dates, figures or decisions. No headings, no bullet lists, no preamble.\n\n"
+        f"{existing_block}"
+        f"New documents (excerpts):\n{blocks}\n\n"
+        "Overview:"
+    )
 
 
-async def refine_summary(
-    new_summary: str,
-    old_summary: Optional[str],
-    recent_context: str,
-) -> str:
-    """Integrate new summary with old summary using LLM."""
-    if not old_summary:
-        return new_summary
-
-    prompt = f"""You are summarizing meeting documents incrementally. Integrate the new information into the existing summary:
-
-EXISTING SUMMARY:
-{old_summary}
-
-NEW INFORMATION:
-{new_summary}
-
-RECENT USER QUESTIONS (Context):
-{recent_context}
-
-Task:
-1. Integrate new information seamlessly
-2. Resolve any conflicts or contradictions
-3. Keep a consistent tone and structure
-4. Highlight details relevant to the user's recent questions
-5. Remove redundancies
-6. Maintain chronological order where applicable
-
-Return the refined, integrated summary."""
-    return llm_text(get_llm().invoke(prompt))
+async def _document_text_from_chunks(session_db: AsyncSession, document_id: int) -> str:
+    rows = await session_db.execute(
+        select(Chunk.content)
+        .where(Chunk.document_id == document_id)
+        .order_by(Chunk.page_number, Chunk.chunk_index)
+    )
+    return "\n".join(rows.scalars().all())
 
 
-async def get_recent_context(session_id: int, session_db: AsyncSession) -> str:
-    """Retrieve recent chat messages for context."""
-    query = select(ChatMessage).where(ChatMessage.session_id == session_id).order_by(ChatMessage.timestamp.desc()).limit(5)
-    result = await session_db.execute(query)
-    messages = result.scalars().all()
+async def update_notebook_summary(
+    session_db: AsyncSession,
+    session: Session,
+    new_documents: List[tuple],
+) -> None:
+    """Fold new documents, and any whose summary is still pending, into the notebook
+    summary with ONE LLM call. Raises LLMBusyError when rate limited (nothing changes)."""
+    pending = (
+        await session_db.execute(
+            select(Document).where(
+                (Document.session_id == session.id) & (Document.summary_pending == True)  # noqa: E712
+            )
+        )
+    ).scalars().all()
+    queued: dict = {d.id: (d, None) for d in pending}
+    for document, text in new_documents:
+        queued[document.id] = (document, text)
+    if not queued:
+        return
 
-    context = ""
-    for msg in reversed(messages):
-        context += f"{msg.role.upper()}: {msg.content}\n"
+    per_document = max(1500, SUMMARY_INPUT_CHARS // len(queued))
+    excerpts = []
+    for document, text in queued.values():
+        if text is None:
+            text = await _document_text_from_chunks(session_db, document.id)
+        excerpts.append((document.filename, summary_excerpt(text, per_document)))
 
-    return context if context else "No recent context."
+    prompt = build_summary_prompt(session.current_summary, excerpts)
+    summary = await call_llm(prompt, purpose="summary", max_tokens=SUMMARY_MAX_TOKENS)
+    if summary:
+        session.current_summary = limit_words(summary, SUMMARY_MAX_WORDS + 20)
+    for document, _ in queued.values():
+        document.summary_pending = False
+        session_db.add(document)
+    session_db.add(session)
+    await session_db.commit()
 
 
-async def ingest_pdf(session_id: int, file_path: str, session_db: AsyncSession, document_id: int) -> None:
+async def ingest_pdf(session_id: int, file_path: str, session_db: AsyncSession, document_id: int) -> bool:
     """
     Ingest a PDF file:
-    1. Extract text page by page and store embedded chunks
-    2. Update session summary
+    1. Extract text page by page and store embedded chunks (always)
+    2. Update the notebook summary with one LLM call
+
+    Returns True when the summary was updated. If the LLM is rate limited or fails,
+    the document and its chunks are kept and its summary is marked pending; the next
+    successful summary call fills it in.
     """
     session = (await session_db.execute(select(Session).where(Session.id == session_id))).scalar_one_or_none()
     if not session:
@@ -313,16 +482,46 @@ async def ingest_pdf(session_id: int, file_path: str, session_db: AsyncSession, 
 
     text = await index_document(session_db, document, file_path)
 
-    new_summary = await generate_new_summary(text)
-    recent_context = await get_recent_context(session_id, session_db)
-    session.current_summary = await refine_summary(
-        new_summary=new_summary,
-        old_summary=session.current_summary,
-        recent_context=recent_context,
+    try:
+        await update_notebook_summary(session_db, session, [(document, text)])
+        return True
+    except Exception as exc:
+        await session_db.rollback()
+        if isinstance(exc, LLMBusyError):
+            logger.warning("Summary for document %s is pending: %s", document_id, exc)
+        else:
+            logger.exception("Summary for document %s failed; marked pending", document_id)
+        document = await session_db.get(Document, document_id)
+        if document is not None:
+            document.summary_pending = True
+            session_db.add(document)
+            await session_db.commit()
+        return False
+
+
+async def summary_is_pending(session_db: AsyncSession, session_id: int) -> bool:
+    row = await session_db.execute(
+        select(Document.id)
+        .where((Document.session_id == session_id) & (Document.summary_pending == True))  # noqa: E712
+        .limit(1)
     )
-    session_db.add(session)
-    await session_db.commit()
-    await session_db.refresh(session)
+    return row.first() is not None
+
+
+async def fill_pending_summary(session_id: int) -> None:
+    """Background job after a successful answer: retry a pending notebook summary.
+    Stays pending (and quiet) if the LLM is still rate limited."""
+    from database import async_session
+
+    try:
+        async with async_session() as session_db:
+            session = await session_db.get(Session, session_id)
+            if session is not None:
+                await update_notebook_summary(session_db, session, [])
+    except LLMBusyError as exc:
+        logger.info("Pending summary for session %s still waiting: %s", session_id, exc)
+    except Exception:
+        logger.exception("Filling the pending summary for session %s failed", session_id)
 
 
 # ---------- Chat ----------
@@ -398,7 +597,38 @@ Question: {query}{format_instruction_for(query)}
 Answer:"""
 
 
-async def _load_sources(session_db: AsyncSession, chunks: List[Chunk]) -> List[dict]:
+_WORD_RE = re.compile(r"[^\W_]+")
+
+
+def trim_around_match(text: str, query: str, limit: int = CHAT_SOURCE_CHARS) -> str:
+    """At most `limit` characters of `text`, placed where the question's words occur most."""
+    if len(text) <= limit:
+        return text
+    from citations import STOPWORDS
+
+    terms = {w for w in _WORD_RE.findall(query.lower()) if len(w) > 2 and w not in STOPWORDS}
+    lowered = text.lower()
+    hits = sorted(m.start() for term in terms for m in re.finditer(r"\b" + re.escape(term), lowered))
+    best_start, best_count = 0, -1
+    step = max(50, limit // 8)
+    for start in range(0, len(text) - limit + step, step):
+        start = min(start, len(text) - limit)
+        count = sum(1 for h in hits if start <= h < start + limit)
+        if count > best_count:
+            best_start, best_count = start, count
+    # Snap to a sentence start (or a word) and end on a whole word.
+    start, end = best_start, best_start + limit
+    if start > 0:
+        sentence = text.find(". ", start, start + 200)
+        space = text.find(" ", start)
+        start = sentence + 2 if sentence != -1 else (space + 1 if space != -1 else start)
+    if end < len(text):
+        space = text.rfind(" ", start, end)
+        end = space if space > start else end
+    return text[start:end].strip()
+
+
+async def _load_sources(session_db: AsyncSession, chunks: List[Chunk], query: str = "") -> List[dict]:
     doc_ids = {c.document_id for c in chunks}
     filenames = {}
     if doc_ids:
@@ -412,7 +642,8 @@ async def _load_sources(session_db: AsyncSession, chunks: List[Chunk]) -> List[d
             "filename": filenames.get(c.document_id, "document"),
             "page": c.page_number,
             "chunk_id": c.id,
-            "content": c.content,
+            # The LLM sees this text, and citation quotes are taken from it.
+            "content": trim_around_match(c.content, query) if query else c.content,
         }
         for c in chunks
     ]
@@ -479,8 +710,10 @@ async def chat_with_documents(
         if not chunks:
             answer = NO_RELEVANT_ANSWER
         else:
-            sources = await _load_sources(session_db, chunks)
-            raw_answer = llm_text(get_llm().invoke(build_chat_prompt(query, sources)))
+            sources = await _load_sources(session_db, chunks[:FINAL_TOP_N], query)
+            raw_answer = await call_llm(
+                build_chat_prompt(query, sources), purpose="answer", max_tokens=ANSWER_MAX_TOKENS
+            )
             answer, citations = build_citations(raw_answer, sources)
             sources_meta = [
                 {"chunk_id": str(s["chunk_id"]), "document_id": s["document_id"]} for s in sources

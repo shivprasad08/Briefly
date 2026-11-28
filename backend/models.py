@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import Column, Computed, Enum as SAEnum, ForeignKey, JSON, Text
 from sqlalchemy.dialects.postgresql import TSVECTOR
+from sqlalchemy import false as sa_false
 from sqlmodel import SQLModel, Field, Relationship
 
 from embeddings import EMBEDDING_DIM
@@ -97,6 +98,10 @@ class Document(SQLModel, table=True):
     file_path: Optional[str] = Field(default=None)
     page_count: Optional[int] = Field(default=None)
     upload_timestamp: datetime = Field(default_factory=datetime.utcnow)
+    # True while the notebook summary doesn't include this document yet (the LLM
+    # was rate limited or failed at upload); the next successful summary call fills it.
+    # The database default matches migrate_db.py, so inserts that omit it still work.
+    summary_pending: bool = Field(default=False, sa_column_kwargs={"server_default": sa_false()})
     # Relationship back to session already defined above
     session: Optional[Session] = Relationship(
         back_populates="documents",

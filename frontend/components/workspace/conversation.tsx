@@ -21,6 +21,8 @@ export interface ChatItem {
   /** Assistant-side failure: the backend's message, and the question to retry. */
   error?: string;
   retryQuery?: string;
+  /** Rate limited: Retry becomes available at this time (ms since epoch). */
+  retryAt?: number;
 }
 
 export interface ActiveCitation {
@@ -32,6 +34,8 @@ interface ConversationProps {
   messages: ChatItem[];
   pending: boolean;
   summary: string | null;
+  /** A PDF isn't in the summary yet (the LLM was busy). */
+  summaryPending?: boolean;
   hasDocuments: boolean;
   indexing: boolean;
   active: ActiveCitation | null;
@@ -44,6 +48,48 @@ interface ConversationProps {
   width?: number;
 }
 
+/** Seconds left until `at`, ticking once a second; 0 when it has passed. */
+function useSecondsUntil(at: number): number {
+  const left = () => Math.max(0, Math.ceil((at - Date.now()) / 1000));
+  const [seconds, setSeconds] = useState(left);
+  useEffect(() => {
+    if (left() === 0) return setSeconds(0);
+    const timer = window.setInterval(() => {
+      const next = left();
+      setSeconds(next);
+      if (next === 0) window.clearInterval(timer);
+    }, 1000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [at]);
+  return seconds;
+}
+
+/** Rate limited: not an error the reader caused, so no red. Retry unlocks after the wait. */
+function BusyNotice({ item, onRetry }: { item: ChatItem; onRetry: (item: ChatItem) => void }) {
+  const seconds = useSecondsUntil(item.retryAt ?? 0);
+  const waiting = seconds > 0;
+  return (
+    <div role="status" className="flex items-start justify-between gap-3 rounded-md border border-rule bg-surface px-3 py-2">
+      <p className="text-sm text-ink-2">
+        {waiting ? `Briefly is busy right now. Try again in ${seconds} ${seconds === 1 ? "second" : "seconds"}.` : "Briefly is ready again."}
+      </p>
+      {item.retryQuery ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="-my-0.5 shrink-0 tabular-nums"
+          disabled={waiting}
+          aria-label={waiting ? `Retry, available in ${seconds} seconds` : "Retry"}
+          onClick={() => onRetry(item)}
+        >
+          <RotateCcw /> {waiting ? `Retry in ${seconds}s` : "Retry"}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
 /** Unique citations of an answer, in [n] order. */
 function sourcesOf(citations: Citation[]): Citation[] {
   const byN = new Map<number, Citation>();
@@ -52,7 +98,7 @@ function sourcesOf(citations: Citation[]): Citation[] {
 }
 
 export const Conversation = forwardRef<HTMLTextAreaElement, ConversationProps>(function Conversation(
-  { messages, pending, summary, hasDocuments, indexing, active, onSend, onRetry, onCite, onShowShortcuts, className, width },
+  { messages, pending, summary, summaryPending = false, hasDocuments, indexing, active, onSend, onRetry, onCite, onShowShortcuts, className, width },
   composerRef,
 ) {
   const [draft, setDraft] = useState("");
@@ -94,7 +140,16 @@ export const Conversation = forwardRef<HTMLTextAreaElement, ConversationProps>(f
             <div className="flex flex-col gap-3">
               <h2 className="text-xs font-medium uppercase tracking-wide text-ink-3">Overview</h2>
               {summary ? (
-                <MarkdownContent content={summary} />
+                <>
+                  <MarkdownContent content={summary} />
+                  {summaryPending ? (
+                    <p className="text-sm text-ink-3">Summary pending for the newest PDF. It updates after your next question.</p>
+                  ) : null}
+                </>
+              ) : summaryPending ? (
+                <p className="font-serif text-md text-ink-2">
+                  Summary pending. Briefly writes it after your next question; you can ask one now.
+                </p>
               ) : (
                 <p className="font-serif text-md text-ink-2">
                   {hasDocuments || indexing
@@ -109,6 +164,8 @@ export const Conversation = forwardRef<HTMLTextAreaElement, ConversationProps>(f
                 <p key={item.key} className="ml-auto max-w-[85%] whitespace-pre-wrap text-right text-base text-ink">
                   {item.content}
                 </p>
+              ) : item.error && item.retryAt ? (
+                <BusyNotice key={item.key} item={item} onRetry={onRetry} />
               ) : item.error ? (
                 <div key={item.key} role="alert" className="flex items-start justify-between gap-3 rounded-md border border-danger/30 bg-danger/5 px-3 py-2">
                   <p className="text-sm text-danger">{item.error}</p>
