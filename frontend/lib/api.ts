@@ -187,6 +187,8 @@ interface RequestOptions {
   json?: unknown;
   body?: BodyInit;
   signal?: AbortSignal;
+  /** Read the body as an ArrayBuffer instead of JSON (e.g. a PDF). */
+  binary?: boolean;
 }
 
 async function request<T>(path: string, options: RequestOptions = {}, allowRefresh = true): Promise<T> {
@@ -224,6 +226,7 @@ async function request<T>(path: string, options: RequestOptions = {}, allowRefre
     throw new ApiError(response.status, await readDetail(response));
   }
   if (response.status === 204) return undefined as T;
+  if (options.binary) return (await response.arrayBuffer()) as T;
   return (await response.json()) as T;
 }
 
@@ -261,9 +264,12 @@ export function uploadDocument(sessionId: number, file: File): Promise<UploadRes
 export const deleteDocument = (sessionId: number, documentId: number) =>
   request<StatusResponse>(`/sessions/${sessionId}/documents/${documentId}`, { method: "DELETE" });
 
-/** URL of the stored PDF (needs the Authorization header; used by the viewer later). */
-export const documentFileUrl = (sessionId: number, documentId: number) =>
-  `${API_BASE_URL}/sessions/${sessionId}/documents/${documentId}/file`;
+/**
+ * The stored PDF as bytes. Sent with the Authorization header (refreshing once on
+ * 401) so the token never appears in a URL.
+ */
+export const fetchDocumentFile = (sessionId: number, documentId: number, signal?: AbortSignal) =>
+  request<ArrayBuffer>(`/sessions/${sessionId}/documents/${documentId}/file`, { binary: true, signal });
 
 // ---------- Chat and messages ----------
 
