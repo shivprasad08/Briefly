@@ -30,6 +30,12 @@ export interface TokenResponse {
   email: string;
 }
 
+export interface UserResponse {
+  id: number;
+  email: string;
+  created_at: string;
+}
+
 export interface SessionResponse {
   id: number;
   name: string;
@@ -220,6 +226,11 @@ async function request<T>(path: string, options: RequestOptions = {}, allowRefre
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }
+
+// ---------- Account ----------
+
+/** Current user. Refreshes an expired access token once; throws if the session is gone. */
+export const getCurrentUser = () => request<UserResponse>("/auth/me");
 
 // ---------- Sessions (notebooks) ----------
 

@@ -1,19 +1,22 @@
 "use client";
 
 import React, { useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
 import { API_BASE_URL } from "@/lib/api";
 import { saveAuth } from "@/lib/auth";
-
-const MotionDiv = motion.div as any;
+import { Button } from "@/components/ui/button";
+import { Field } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { PasswordInput } from "@/components/ui/password-input";
+import { cn, focusRing } from "@/lib/utils";
 
 type AuthMode = "login" | "signup" | "forgot" | "reset";
 
 interface AuthError {
   field?: string;
   message: string;
+  /** info = neutral notice (e.g. reset done), not an error */
+  tone?: "info";
 }
 
 export default function AuthForm() {
@@ -90,9 +93,9 @@ export default function AuthForm() {
           setMode("reset");
           setPassword("");
           setConfirmPassword("");
-          setError({ message: "Reset token created for local development. Set your new password below." });
+          setError({ message: "Reset token created for local development. Set a new password below.", tone: "info" });
         } else {
-          setError({ message: data.message });
+          setError({ message: data.message, tone: "info" });
         }
         return;
       }
@@ -102,7 +105,7 @@ export default function AuthForm() {
         setPassword("");
         setConfirmPassword("");
         setResetToken("");
-        setError({ message: "Password reset successfully. You can sign in now." });
+        setError({ message: "Password reset. Sign in with your new password.", tone: "info" });
         return;
       }
 
@@ -120,176 +123,141 @@ export default function AuthForm() {
 
   if (success) {
     return (
-      <MotionDiv
-        initial={{ opacity: 0, scale: 0.95 }}
-        animate={{ opacity: 1, scale: 1 }}
-        className="flex flex-col items-center gap-6 py-12 text-center"
-      >
-        <div className="w-16 h-16 rounded-full bg-gradient-to-br from-white to-white/60 flex items-center justify-center shadow-[0_0_30px_rgba(255,255,255,0.2)]">
-          <svg className="w-8 h-8 text-black" fill="none" stroke="currentColor" strokeWidth={2.5} viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-          </svg>
-        </div>
-        <p className="text-white/80 text-lg font-light">Redirecting to your dashboard…</p>
-      </MotionDiv>
+      <div className="flex flex-col gap-1 animate-fade-in" role="status">
+        <h2 className="text-lg font-medium text-ink">Signed in</h2>
+        <p className="text-base text-ink-2">Opening your notebooks…</p>
+      </div>
     );
   }
 
+  // Typing again clears a stale error (field or form level); validation re-runs on submit.
+  const clearError = () => {
+    if (error && error.tone !== "info") setError(null);
+  };
+
+  const heading = {
+    login: "Sign in",
+    signup: "Create an account",
+    forgot: "Reset your password",
+    reset: "Set a new password",
+  }[mode];
+  const intro = {
+    login: null,
+    signup: "Your notebooks and PDFs are private to your account.",
+    forgot: "Enter the email you signed up with. In production the reset link arrives by email.",
+    reset: "Paste the reset token, then choose a new password.",
+  }[mode];
+  const needsConfirm = mode === "signup" || mode === "reset";
+  const submitLabel = loading
+    ? { login: "Signing in…", signup: "Creating account…", forgot: "Requesting reset…", reset: "Resetting password…" }[mode]
+    : { login: "Sign in", signup: "Create account", forgot: "Request reset", reset: "Set new password" }[mode];
+
+  // Inline links: padding widens the hit area without moving the text.
+  const textLink = cn(
+    "-my-2 inline-block py-2",
+    "rounded-sm font-medium text-ink underline decoration-rule-control underline-offset-[3px] transition-colors duration-1 hover:decoration-ink",
+    focusRing,
+  );
+
   return (
-    <div className="w-full max-w-sm mx-auto">
-      {/* Mode Toggle */}
-      <div className="flex rounded-full border border-white/10 bg-white/5 p-1 mb-8 backdrop-blur-sm">
-        {(["login", "signup"] as AuthMode[]).map((m) => (
-          <button
-            key={m}
-            onClick={() => switchMode(m)}
-            className={`flex-1 py-2 rounded-full text-sm font-medium transition-all duration-300 ${
-              mode === m
-                ? "bg-white text-black shadow"
-                : "text-white/50 hover:text-white/80"
-            }`}
-          >
-            {m === "login" ? "Sign In" : "Sign Up"}
-          </button>
-        ))}
+    <div className="w-full">
+      <div className="mb-6 flex flex-col gap-1">
+        <h2 className="text-lg font-medium text-ink">{heading}</h2>
+        {intro && <p className="text-base text-ink-2">{intro}</p>}
       </div>
 
-      <AnimatePresence mode="wait">
-        <MotionDiv
-          key={mode}
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -12 }}
-          transition={{ duration: 0.25 }}
-        >
-          <form onSubmit={handleSubmit} className="space-y-4">
-            {/* Email */}
-            <div>
-              <label className="block text-xs text-white/50 mb-1.5 ml-1">Email</label>
-              <input
-                type="email"
+      <form key={mode} onSubmit={handleSubmit} className="flex flex-col gap-4 animate-fade-in">
+        <Field label="Email">
+          <Input
+            type="email"
+            required
+            autoComplete="email"
+            autoFocus={mode !== "login"}
+            value={email}
+            onChange={(e) => { setEmail(e.target.value); clearError(); }}
+            placeholder="you@company.com"
+          />
+        </Field>
+
+        {mode !== "forgot" && (
+          <Field
+            label={mode === "reset" ? "New password" : "Password"}
+            hint={needsConfirm ? "At least 8 characters." : undefined}
+            error={error?.field === "password" ? error.message : undefined}
+            labelAction={
+              mode === "login" ? (
+                <button type="button" onClick={requestReset} className={cn(textLink, "text-sm font-normal text-ink-2 hover:text-ink")}>
+                  Forgot password
+                </button>
+              ) : undefined
+            }
+          >
+            <PasswordInput
                 required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@example.com"
-                className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white text-sm placeholder-white/20 focus:outline-none focus:border-white/30 focus:bg-white/8 transition-all"
-              />
-            </div>
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
+              value={password}
+              onChange={(e) => { setPassword(e.target.value); clearError(); }}
+            />
+          </Field>
+        )}
 
-            {/* Password */}
-            {mode !== "forgot" && (
-            <div>
-              <label className="block text-xs text-white/50 mb-1.5 ml-1">Password</label>
-              <input
-                type="password"
+        {needsConfirm && (
+          <Field label="Confirm password" error={error?.field === "confirmPassword" ? error.message : undefined}>
+            <PasswordInput
                 required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={mode === "signup" || mode === "reset" ? "Min. 8 characters" : "••••••••"}
-                className={`w-full bg-white/5 border rounded-xl px-4 py-3 text-white text-sm placeholder-white/20 focus:outline-none transition-all ${
-                  error?.field === "password"
-                    ? "border-red-500/60 focus:border-red-500"
-                    : "border-white/10 focus:border-white/30 focus:bg-white/8"
-                }`}
-              />
-              {error?.field === "password" && (
-                <p className="text-red-400 text-xs mt-1.5 ml-1">{error.message}</p>
-              )}
-            </div>
+              autoComplete="new-password"
+              value={confirmPassword}
+              onChange={(e) => { setConfirmPassword(e.target.value); clearError(); }}
+            />
+          </Field>
+        )}
+
+        {mode === "reset" && (
+          <Field label="Reset token">
+            <Input value={resetToken} onChange={(e) => { setResetToken(e.target.value); clearError(); }} required className="font-mono text-sm" />
+          </Field>
+        )}
+
+        {error && !error.field && (
+          <p
+            role={error.tone === "info" ? "status" : "alert"}
+            className={cn(
+              "rounded-md border px-3 py-2 text-sm",
+              error.tone === "info" ? "border-rule bg-surface-2 text-ink-2" : "border-danger/30 bg-danger/5 text-danger",
             )}
-
-            {/* Confirm Password (signup only) */}
-            <AnimatePresence>
-              {(mode === "signup" || mode === "reset") && (
-                <MotionDiv
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: "auto" }}
-                  exit={{ opacity: 0, height: 0 }}
-                  transition={{ duration: 0.2 }}
-                >
-                  <label className="block text-xs text-white/50 mb-1.5 ml-1">Confirm Password</label>
-                  <input
-                    type="password"
-                    required={mode === "signup" || mode === "reset"}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Repeat your password"
-                    className={`w-full bg-white/5 border rounded-xl px-4 py-3 text-white text-sm placeholder-white/20 focus:outline-none transition-all ${
-                      error?.field === "confirmPassword"
-                        ? "border-red-500/60 focus:border-red-500"
-                        : "border-white/10 focus:border-white/30 focus:bg-white/8"
-                    }`}
-                  />
-                  {error?.field === "confirmPassword" && (
-                    <p className="text-red-400 text-xs mt-1.5 ml-1">{error.message}</p>
-                  )}
-                </MotionDiv>
-              )}
-            </AnimatePresence>
-
-            {/* Generic error */}
-            {error && !error.field && (
-              <MotionDiv
-                initial={{ opacity: 0, y: -4 }}
-                animate={{ opacity: 1, y: 0 }}
-                className="flex items-start gap-2 bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-3"
-              >
-                <svg className="w-4 h-4 text-red-400 mt-0.5 shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-                  <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
-                </svg>
-                <p className="text-red-300 text-sm">{error.message}</p>
-              </MotionDiv>
-            )}
-
-            {/* Submit */}
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full py-3 rounded-xl bg-white text-black font-semibold text-sm hover:bg-white/90 active:scale-[0.98] transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed mt-2 shadow-[0_0_20px_rgba(255,255,255,0.15)]"
-            >
-              {loading ? (
-                <span className="flex items-center justify-center gap-2">
-                  <svg className="animate-spin w-4 h-4" fill="none" viewBox="0 0 24 24">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z" />
-                  </svg>
-                  {mode === "login" ? "Signing in…" : mode === "signup" ? "Creating account…" : mode === "forgot" ? "Sending reset link…" : "Resetting password…"}
-                </span>
-              ) : mode === "login" ? (
-                "Sign In"
-              ) : mode === "signup" ? (
-                "Create Account"
-              ) : mode === "forgot" ? (
-                "Send Reset Request"
-              ) : (
-                "Set New Password"
-              )}
-            </button>
-          </form>
-
-          {mode === "login" && (
-            <button type="button" onClick={requestReset} className="w-full mt-4 text-xs text-white/50 hover:text-white underline">
-              Forgot password?
-            </button>
-          )}
-          {mode === "forgot" && (
-            <p className="text-xs text-white/40 mt-4 text-center">Enter your registered email. In production, the reset token will be delivered by email.</p>
-          )}
-          {mode === "reset" && (
-            <div className="mt-4 space-y-2">
-              <label className="block text-xs text-white/50 ml-1">Reset token</label>
-              <input value={resetToken} onChange={(e) => setResetToken(e.target.value)} required className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white text-xs" />
-            </div>
-          )}
-
-          <p className="text-center text-xs text-white/25 mt-6">
-            By continuing, you agree to our{" "}
-            <Link href="#" className="underline text-white/40 hover:text-white/60 transition-colors">Terms</Link>
-            {" "}and{" "}
-            <Link href="#" className="underline text-white/40 hover:text-white/60 transition-colors">Privacy Policy</Link>.
+          >
+            {error.message}
           </p>
-        </MotionDiv>
-      </AnimatePresence>
+        )}
+
+        <Button type="submit" disabled={loading} className="mt-2 w-full">
+          {submitLabel}
+        </Button>
+      </form>
+
+      <p className="mt-6 text-base text-ink-2">
+        {mode === "login" && (
+          <>
+            No account?{" "}
+            <button type="button" onClick={() => switchMode("signup")} className={textLink}>
+              Create one
+            </button>
+          </>
+        )}
+        {mode === "signup" && (
+          <>
+            Have an account?{" "}
+            <button type="button" onClick={() => switchMode("login")} className={textLink}>
+              Sign in
+            </button>
+          </>
+        )}
+        {(mode === "forgot" || mode === "reset") && (
+          <button type="button" onClick={() => switchMode("login")} className={textLink}>
+            Back to sign in
+          </button>
+        )}
+      </p>
     </div>
   );
 }

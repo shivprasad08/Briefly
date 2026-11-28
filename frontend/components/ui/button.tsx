@@ -2,36 +2,34 @@ import * as React from "react"
 import { Slot } from "@radix-ui/react-slot"
 import { cva, type VariantProps } from "class-variance-authority"
 
-import { cn } from "@/lib/utils"
+import { cn, focusRing, iconSlot } from "@/lib/utils"
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
+  cn(
+    "inline-flex select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-medium",
+    "transition-colors duration-1 ease-standard",
+    "disabled:pointer-events-none disabled:opacity-45",
+    focusRing,
+    iconSlot,
+  ),
   {
     variants: {
       variant: {
-        default:
-          "bg-primary text-primary-foreground shadow hover:bg-primary/90",
-        destructive:
-          "bg-destructive text-destructive-foreground shadow-sm hover:bg-destructive/90",
-        outline:
-          "border border-input bg-background shadow-sm hover:bg-accent hover:text-accent-foreground",
+        /** Ink on paper. One per view. */
+        primary: "bg-ink text-paper hover:bg-ink/85 active:bg-ink/75",
         secondary:
-          "bg-secondary text-secondary-foreground shadow-sm hover:bg-secondary/80",
-        ghost: "hover:bg-accent hover:text-accent-foreground",
-        link: "text-primary underline-offset-4 hover:underline",
+          "border border-rule-strong bg-surface text-ink hover:border-rule-control hover:bg-surface-2 active:bg-rule",
+        ghost: "text-ink-2 hover:bg-surface-2 hover:text-ink active:bg-rule",
+        danger: "bg-danger text-destructive-foreground hover:bg-danger/90 active:bg-danger/80",
       },
       size: {
-        default: "h-9 px-4 py-2",
-        sm: "h-8 rounded-md px-3 text-xs",
-        lg: "h-10 rounded-md px-8",
-        icon: "h-9 w-9",
+        sm: "h-7 px-2.5 text-sm",
+        // 36px with a mouse/trackpad, 44px on touch.
+        md: "h-11 px-3 text-base pointer-fine:h-9",
       },
     },
-    defaultVariants: {
-      variant: "default",
-      size: "default",
-    },
-  }
+    defaultVariants: { variant: "primary", size: "md" },
+  },
 )
 
 export interface ButtonProps
@@ -41,16 +39,17 @@ export interface ButtonProps
 }
 
 const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
-  ({ className, variant, size, asChild = false, ...props }, ref) => {
+  ({ className, variant, size, asChild = false, type, ...props }, ref) => {
     const Comp = asChild ? Slot : "button"
     return (
       <Comp
-        className={cn(buttonVariants({ variant, size, className }))}
         ref={ref}
+        type={asChild ? undefined : type ?? "button"}
+        className={cn(buttonVariants({ variant, size }), className)}
         {...props}
       />
     )
-  }
+  },
 )
 Button.displayName = "Button"
 

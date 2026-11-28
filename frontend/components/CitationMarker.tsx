@@ -1,6 +1,9 @@
 "use client";
 
 import type { Citation } from "@/lib/api";
+import { cn, focusRing } from "@/lib/utils";
+import { PageRef } from "@/components/ui/page-ref";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 interface CitationMarkerProps {
   n: number;
@@ -8,18 +11,34 @@ interface CitationMarkerProps {
   onCite?: (citation: Citation) => void;
 }
 
-/** Inline [n] marker in an answer; clicking it reports the citation to the caller. */
+/**
+ * Inline [n] marker in an answer. Evidence colour (highlighter yellow), mono
+ * number, 4px radius. Clicking reports the citation to the caller.
+ */
 export function CitationMarker({ n, citation, onCite }: CitationMarkerProps) {
-  const where = citation.page ? `${citation.filename}, p. ${citation.page}` : citation.filename;
+  const label = citation.page ? `Source ${n}, page ${citation.page}` : `Source ${n}`;
   return (
-    <button
-      type="button"
-      onClick={() => onCite?.(citation)}
-      title={where}
-      aria-label={`Source ${n}: ${where}`}
-      className="mx-0.5 inline-flex items-center rounded bg-blue-500/15 px-1 align-super text-[10px] font-semibold leading-4 text-blue-300 transition-colors hover:bg-blue-500/30 hover:text-blue-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-blue-400"
-    >
-      [{n}]
-    </button>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          onClick={() => onCite?.(citation)}
+          aria-label={label}
+          className={cn(
+            "mx-[1px] inline-flex h-[18px] items-center rounded-sm border-b border-transparent bg-mark px-1",
+            "align-[1px] font-mono text-xs font-medium tabular-nums leading-none text-mark-ink",
+            "transition-colors duration-1 ease-standard",
+            "hover:border-mark-strong active:bg-mark-strong/40",
+            focusRing,
+          )}
+        >
+          [{n}]
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="top">
+        <span className="max-w-[16rem] truncate text-ink">{citation.filename}</span>
+        {citation.page ? <PageRef page={citation.page} /> : null}
+      </TooltipContent>
+    </Tooltip>
   );
 }
