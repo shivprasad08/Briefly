@@ -19,7 +19,7 @@ UNAVAILABLE = "Embedding model unavailable: ConnectionError: could not download 
 def storage(monkeypatch, tmp_path):
     monkeypatch.setattr(service, "STORAGE_DIR", tmp_path)
     monkeypatch.setattr(service, "LEGACY_STORAGE_DIR", tmp_path / "legacy")
-    monkeypatch.setattr(service, "get_llm", lambda: FakeLLM("Summary."))
+    monkeypatch.setattr(service, "get_llm", lambda **_: FakeLLM("Summary."))
     return tmp_path
 
 

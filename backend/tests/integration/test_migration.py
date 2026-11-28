@@ -96,6 +96,7 @@ async def test_migrates_old_schema_then_is_idempotent(pg_engine, capsys):
         "added chunk.char_end INTEGER",
         "added document.page_count INTEGER",
         "added document.file_path VARCHAR",
+        "added document.summary_pending BOOLEAN DEFAULT FALSE NOT NULL",
         "added messages.citations JSON",
         "made user.hashed_password nullable",
         "enabled pgvector extension",
@@ -108,6 +109,9 @@ async def test_migrates_old_schema_then_is_idempotent(pg_engine, capsys):
 
     async with pg_engine.connect() as conn:
         assert (await column_info(conn, "chunk", "embedding"))[0] == f"vector({EMBEDDING_DIM})"
+        # Existing documents are not pending.
+        pending = (await conn.execute(text("SELECT DISTINCT summary_pending FROM document"))).scalars().all()
+        assert pending == [False]
         assert (await column_info(conn, "chunk", "tsv"))[:2] == ("tsvector", True)
         assert (await column_info(conn, "document", "file_path"))[2] is False  # nullable
         rows = (await conn.execute(text(

@@ -99,6 +99,28 @@ def fake_local_embeddings(request, monkeypatch):
     monkeypatch.setattr(embeddings, "embed_query", fake_vector)
 
 
+def fake_rerank_scores(query: str, passages) -> list[float]:
+    """Stand-in cross-encoder: how many of the question's words each passage contains."""
+    import re
+
+    words = {w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2}
+    return [float(sum(w in p.lower() for w in words)) for p in passages]
+
+
+@pytest.fixture(autouse=True)
+def fake_local_reranker(request, monkeypatch):
+    """Unit and postgres tests never download or load the cross-encoder (slow tests do)."""
+    if request.node.get_closest_marker("slow"):
+        return
+    import reranker
+
+    def blocked(*args, **kwargs):
+        raise AssertionError("tests must not load the real reranker; mark them slow")
+
+    monkeypatch.setattr(reranker, "_create_model", blocked)
+    monkeypatch.setattr(reranker, "score_passages", fake_rerank_scores)
+
+
 @pytest.fixture
 def client():
     app.dependency_overrides[rate_limit] = lambda: None

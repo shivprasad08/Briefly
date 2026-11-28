@@ -1,15 +1,15 @@
 import asyncio
-import json
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 import embeddings
+import reranker
 from config import (
     CANDIDATE_COUNT,
     ENABLE_SPARSE,
@@ -90,89 +90,11 @@ def reciprocal_rank_fusion(dense: List[Chunk], sparse: List[Chunk], k: int = 60)
     fused.sort(key=lambda x: x[1], reverse=True)
     return fused
 
-# ---------- Reranking ----------
-
-RERANK_SNIPPET_CHARS = 1200
-
-RERANK_PROMPT = (
-    "You are given a user query and numbered document snippets.\n"
-    "Rate how useful each snippet is for answering the query, from 0 (irrelevant) to 10 (directly answers it).\n"
-    'Respond with ONLY a JSON array, one object per snippet, like [{{"id": 1, "score": 7}}, {{"id": 2, "score": 0}}].\n'
-    "Use the snippet numbers as ids. No prose, no code fences.\n\n"
-    "Query: {query}\n\n"
-    "Snippets:\n{context}\n"
-)
-
-
-def parse_rerank_scores(raw: str, num_snippets: int) -> Optional[Dict[int, float]]:
-    """Parse reranker output into {snippet_number: score}. Returns None if unusable."""
-    if not raw:
-        return None
-    text = re.sub(r"```(?:json)?", "", raw).strip()
-    data: Any = None
-    try:
-        data = json.loads(text)
-    except (ValueError, TypeError):
-        match = re.search(r"\[.*\]", text, re.DOTALL)
-        if match:
-            try:
-                data = json.loads(match.group(0))
-            except (ValueError, TypeError):
-                data = None
-    if isinstance(data, dict):
-        data = next((v for v in data.values() if isinstance(v, list)), None)
-    if not isinstance(data, list):
-        return None
-
-    scores: Dict[int, float] = {}
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        try:
-            snippet_id = int(item.get("id"))
-            score = float(item.get("score"))
-        except (TypeError, ValueError):
-            continue
-        if 1 <= snippet_id <= num_snippets and snippet_id not in scores:
-            scores[snippet_id] = score
-    return scores or None
-
-
-def rerank_chunks(query: str, chunks: List[Chunk], top_n: int = 5) -> List[Chunk]:
-    """Rerank chunks with the Groq LLM. Falls back to the incoming (RRF) order on any failure."""
-    if not chunks:
-        return []
-    fallback = chunks[:top_n]
-    from service import get_llm, llm_text  # local import: service imports this module lazily
-
-    context = "\n\n".join(
-        f"[{i}] {c.content[:RERANK_SNIPPET_CHARS]}" for i, c in enumerate(chunks, start=1)
-    )
-    try:
-        resp = get_llm().invoke(RERANK_PROMPT.format(query=query, context=context))
-        raw = llm_text(resp)
-    except Exception as exc:  # network/API errors must not break chat
-        logger.warning("Reranker call failed, using RRF order: %s", exc)
-        return fallback
-
-    scores = parse_rerank_scores(raw, len(chunks))
-    if scores is None:
-        logger.warning("Reranker returned unusable output, using RRF order: %.200s", raw)
-        return fallback
-
-    # Stable sort: unscored snippets sink below scored ones but keep their RRF order.
-    order = sorted(
-        range(len(chunks)),
-        key=lambda i: scores.get(i + 1, float("-inf")),
-        reverse=True,
-    )
-    return [chunks[i] for i in order[:top_n]]
-
 # ---------- Orchestrator ----------
 
 
 async def hybrid_retrieve(session: AsyncSession, session_id: int, query: str) -> List[Chunk]:
-    """Perform hybrid retrieval and optional reranking, returning final Chunk list."""
+    """Dense + sparse retrieval, RRF fusion, then local reranking. Returns the final chunks."""
     start = time.time()
     query_vec = await embeddings.aembed_query(query)
     logger.info("Embedding latency: %.2f s", time.time() - start)
@@ -187,8 +109,9 @@ async def hybrid_retrieve(session: AsyncSession, session_id: int, query: str) ->
     fused = reciprocal_rank_fusion(dense, sparse, k=RRF_K)
     top_candidates = [c for c, _ in fused[:CANDIDATE_COUNT]]
     logger.info("Fusion produced %d candidates", len(top_candidates))
+    # Local cross-encoder (or RRF order with RERANKER=none); off the event loop.
     final_chunks = (
-        await asyncio.to_thread(rerank_chunks, query, top_candidates, FINAL_TOP_N)
+        await asyncio.to_thread(reranker.rerank, query, top_candidates, FINAL_TOP_N)
         if top_candidates
         else []
     )

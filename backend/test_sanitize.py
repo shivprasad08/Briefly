@@ -80,7 +80,7 @@ def test_generated_pdf_really_produces_nul_and_extract_pages_cleans_it(tmp_path)
 @pytest.fixture
 def storage(monkeypatch, tmp_path):
     monkeypatch.setattr(service, "STORAGE_DIR", tmp_path)
-    monkeypatch.setattr(service, "get_llm", lambda: FakeLLM("Summary\x00 with a ﬁnal NUL."))
+    monkeypatch.setattr(service, "get_llm", lambda **_: FakeLLM("Summary\x00 with a ﬁnal NUL."))
     return tmp_path
 
 
@@ -172,7 +172,7 @@ def test_unexpected_chat_error_returns_generic_500(client, monkeypatch):
     owner = create_user("owner@example.com")
     seeded = create_session_with_chunks(owner.id, [(1, "Secret content about budgets.")])
 
-    def broken_llm():
+    def broken_llm(**_):
         raise RuntimeError("INSERT INTO messages ... Secret content about budgets [0.1, 0.2]")
 
     monkeypatch.setattr(service, "get_llm", broken_llm)

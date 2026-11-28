@@ -44,6 +44,8 @@ export interface SessionResponse {
   updated_at: string;
   document_count: number;
   last_question: string | null;
+  /** A PDF isn't in the summary yet (the LLM was busy); it fills in later. */
+  summary_pending: boolean;
 }
 
 export interface DocumentResponse {
@@ -59,6 +61,7 @@ export interface UploadResponse {
   page_count: number | null;
   status: string;
   summary_updated: boolean;
+  summary_pending: boolean;
 }
 
 export interface ChatResponse {
@@ -114,12 +117,20 @@ export interface StatusResponse {
 
 export class ApiError extends Error {
   readonly status: number;
+  /** Seconds to wait before trying again (HTTP 429: the LLM is rate limited). */
+  readonly retryAfter: number | null;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, retryAfter: number | null = null) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.retryAfter = retryAfter;
   }
+}
+
+/** True for "Briefly is busy right now" (HTTP 429 with a wait). */
+export function isBusyError(error: unknown): error is ApiError & { retryAfter: number } {
+  return error instanceof ApiError && error.status === 429 && error.retryAfter !== null;
 }
 
 export function errorMessage(error: unknown, fallback = "Something went wrong. Please try again."): string {
@@ -133,20 +144,28 @@ export function parseApiDate(value: string): Date {
   return new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(value) ? value : `${value}Z`);
 }
 
-async function readDetail(response: Response): Promise<string> {
+function seconds(value: unknown): number | null {
+  const n = typeof value === "string" ? Number(value) : value;
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.ceil(n) : null;
+}
+
+export async function readError(response: Response): Promise<ApiError> {
+  let message = `Request failed (${response.status})`;
+  let retryAfter = seconds(response.headers.get("Retry-After"));
   try {
     const data = await response.json();
     const detail = data?.detail;
-    if (typeof detail === "string") return detail;
-    if (Array.isArray(detail)) {
+    retryAfter = seconds(data?.retry_after) ?? retryAfter;
+    if (typeof detail === "string") message = detail;
+    else if (Array.isArray(detail)) {
       // FastAPI validation errors: [{loc, msg, type}, ...]
       const messages = detail.map((item) => item?.msg).filter(Boolean);
-      if (messages.length) return messages.join("; ");
+      if (messages.length) message = messages.join("; ");
     }
   } catch {
     // not JSON
   }
-  return `Request failed (${response.status})`;
+  return new ApiError(response.status, message, retryAfter);
 }
 
 // ---------- Core request with one refresh-and-retry ----------
@@ -223,7 +242,7 @@ async function request<T>(path: string, options: RequestOptions = {}, allowRefre
   }
 
   if (!response.ok) {
-    throw new ApiError(response.status, await readDetail(response));
+    throw await readError(response);
   }
   if (response.status === 204) return undefined as T;
   if (options.binary) return (await response.arrayBuffer()) as T;

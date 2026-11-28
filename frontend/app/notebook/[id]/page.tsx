@@ -25,6 +25,7 @@ import {
   deleteDocument,
   errorMessage,
   getConversation,
+  isBusyError,
   getSession,
   listDocuments,
   listSessionConversations,
@@ -36,6 +37,7 @@ import {
 import { useRequireAuth } from "@/lib/auth";
 import { isTypingTarget, useDelayedFlag, useMediaQuery, usePersistentState } from "@/lib/hooks";
 import { forgetPdfDocument } from "@/lib/pdf";
+import { takeUploads } from "@/lib/pending-uploads";
 
 let keySeq = 0;
 const nextKey = () => `local-${++keySeq}`;
@@ -43,10 +45,21 @@ const nextKey = () => `local-${++keySeq}`;
 const CHAT_MIN = 400;
 const CHAT_MAX = 480;
 
-export default function NotebookWorkspace({ params }: { params: { id: string } }) {
+export default function NotebookWorkspace({
+  params,
+  searchParams,
+}: {
+  params: { id: string };
+  searchParams?: { rename?: string };
+}) {
   const router = useRouter();
   const authReady = useRequireAuth();
   const sessionId = Number(params.id);
+  // "New notebook" in the library opens here with the title ready to rename, once.
+  const [autoRename] = useState(searchParams?.rename === "1");
+  useEffect(() => {
+    if (searchParams?.rename) window.history.replaceState(null, "", `/notebook/${params.id}`);
+  }, [searchParams?.rename, params.id]);
 
   // ---------- layout ----------
   const isWide = useMediaQuery("(min-width: 1280px)", true);
@@ -157,6 +170,13 @@ export default function NotebookWorkspace({ params }: { params: { id: string } }
     [sessionId, refreshSources],
   );
 
+  // PDFs dropped on the library to create this notebook start uploading as soon as it opens.
+  useEffect(() => {
+    if (!authReady || !Number.isInteger(sessionId)) return;
+    const files = takeUploads(sessionId);
+    if (files.length) void uploadFiles(files);
+  }, [authReady, sessionId, uploadFiles]);
+
   const removeDocument = useCallback(
     async (doc: DocumentResponse) => {
       try {
@@ -181,6 +201,10 @@ export default function NotebookWorkspace({ params }: { params: { id: string } }
   };
 
   // ---------- chat ----------
+  // A pending summary is written on the server right after an answer; read it back then.
+  const summaryPendingRef = useRef(false);
+  summaryPendingRef.current = Boolean(session?.summary_pending);
+
   const ask = useCallback(
     async (query: string) => {
       setPending(true);
@@ -191,7 +215,13 @@ export default function NotebookWorkspace({ params }: { params: { id: string } }
           ...current,
           { key: nextKey(), role: "assistant", content: result.response, citations: result.citations, createdAt: new Date() },
         ]);
+        if (summaryPendingRef.current) {
+          window.setTimeout(() => {
+            getSession(sessionId).then(setSession).catch(() => undefined);
+          }, 4000);
+        }
       } catch (err) {
+        const busy = isBusyError(err);
         setMessages((current) => [
           ...current,
           {
@@ -200,8 +230,9 @@ export default function NotebookWorkspace({ params }: { params: { id: string } }
             content: "",
             citations: [],
             createdAt: new Date(),
-            error: `Couldn't get an answer. ${errorMessage(err)}`,
+            error: busy ? errorMessage(err) : `Couldn't get an answer. ${errorMessage(err)}`,
             retryQuery: query,
+            retryAt: busy ? Date.now() + err.retryAfter * 1000 : undefined,
           },
         ]);
       } finally {
@@ -350,6 +381,7 @@ export default function NotebookWorkspace({ params }: { params: { id: string } }
         <div className="min-w-0 flex-1">
           <NotebookTitle
             name={session.name}
+            autoEdit={autoRename}
             onRename={async (name) => {
               try {
                 setSession(await renameSession(sessionId, name));
@@ -398,6 +430,7 @@ export default function NotebookWorkspace({ params }: { params: { id: string } }
             messages={messages}
             pending={pending}
             summary={session.current_summary}
+            summaryPending={session.summary_pending}
             hasDocuments={documents.length > 0}
             indexing={indexing}
             active={active}
@@ -420,6 +453,7 @@ export default function NotebookWorkspace({ params }: { params: { id: string } }
               messages={messages}
               pending={pending}
               summary={session.current_summary}
+              summaryPending={session.summary_pending}
               hasDocuments={documents.length > 0}
               indexing={indexing}
               active={active}

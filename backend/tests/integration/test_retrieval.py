@@ -1,13 +1,10 @@
 import os
-import re
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import text
 
 import embeddings
 import hybrid_search
-import service
 from models import Chunk
 from tests.integration.conftest import unit_vector
 
@@ -70,19 +67,6 @@ async def test_sparse_matches_question_sharing_only_two_words(seed, pg_sessions)
     assert empty == []
 
 
-class KeywordReranker:
-    """Fake Groq reranker: scores 10 for snippets containing the keyword, else 1."""
-
-    def __init__(self, keyword):
-        self.keyword = keyword
-
-    def invoke(self, prompt):
-        scores = []
-        for number, body in re.findall(r"^\[(\d+)\] (.*)$", prompt, re.MULTILINE):
-            scores.append({"id": int(number), "score": 10 if self.keyword in body else 1})
-        return SimpleNamespace(content=str(scores).replace("'", '"'))
-
-
 async def test_hybrid_retrieve_end_to_end(seed, pg_sessions, monkeypatch):
     seeded = await seed([
         (1, "Dense favourite with no keyword overlap.", unit_vector((0, 1.0))),
@@ -90,13 +74,13 @@ async def test_hybrid_retrieve_end_to_end(seed, pg_sessions, monkeypatch):
         (3, "Completely unrelated appendix.", unit_vector((2, 1.0))),
     ])
     monkeypatch.setattr(embeddings, "embed_query", lambda q: unit_vector((0, 1.0)))
-    monkeypatch.setattr(service, "get_llm", lambda: KeywordReranker("budget"))
+    # The reranker is the conftest stand-in (question-word overlap); no LLM is involved.
 
     async with pg_sessions() as db:
         results = await hybrid_search.hybrid_retrieve(db, seeded.session_id, "falcon budget approval")
 
     assert all(isinstance(c, Chunk) for c in results)
     assert {c.id for c in results} == set(seeded.chunk_ids)
-    # Sparse match + reranker put the keyword chunk first despite the dense ordering.
+    # Sparse match + local reranker put the keyword chunk first despite the dense ordering.
     assert results[0].content == "The Falcon budget approval happened in March."
     assert results[0].page_number == 2

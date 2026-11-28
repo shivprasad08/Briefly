@@ -6,11 +6,13 @@ import { cn, focusRing } from "@/lib/utils";
 interface NotebookTitleProps {
   name: string;
   onRename: (name: string) => Promise<void>;
+  /** Open in rename mode (a notebook that was just created). */
+  autoEdit?: boolean;
 }
 
 /** Notebook title in Newsreader. Click (or Enter) to rename in place; nothing around it moves. */
-export function NotebookTitle({ name, onRename }: NotebookTitleProps) {
-  const [editing, setEditing] = useState(false);
+export function NotebookTitle({ name, onRename, autoEdit = false }: NotebookTitleProps) {
+  const [editing, setEditing] = useState(autoEdit);
   const [value, setValue] = useState(name);
   const [saving, setSaving] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -21,7 +23,9 @@ export function NotebookTitle({ name, onRename }: NotebookTitleProps) {
   }, [name, editing]);
 
   useEffect(() => {
-    if (editing) inputRef.current?.select();
+    if (!editing) return;
+    inputRef.current?.focus();
+    inputRef.current?.select();
   }, [editing]);
 
   const finish = async (save: boolean) => {

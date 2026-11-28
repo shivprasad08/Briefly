@@ -66,7 +66,7 @@ async def test_chat_returns_citations_with_page_numbers(api, seed, monkeypatch):
     ])
     monkeypatch.setattr(embeddings, "embed_query", lambda q: unit_vector((0, 1.0), (1, 0.5)))
     groq = FakeGroq()
-    monkeypatch.setattr(service, "get_llm", lambda: groq)
+    monkeypatch.setattr(service, "get_llm", lambda **_: groq)
 
     response = await api.post(
         f"/sessions/{seeded.session_id}/chat",
