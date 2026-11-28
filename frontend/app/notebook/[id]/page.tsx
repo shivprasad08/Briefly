@@ -1,260 +1,249 @@
 "use client";
 
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Notebook, store, Source, ChatMessage } from '@/lib/store';
-import { extractTextFromPdf } from '@/lib/pdf-extractor';
-import { v4 as uuidv4 } from 'uuid';
 import { MarkdownContent } from '@/components/MarkdownContent';
-import { ArrowLeft, Settings, User, Plus, FileText, Upload, Send, Paperclip, Globe, Sliders, Mic, File, Info, Trash2, CheckSquare, Search } from 'lucide-react';
+import { ArrowLeft, Settings, User, Plus, FileText, Upload, Send, Paperclip, Globe, Sliders, Mic, File, Info, Trash2, CheckSquare, Search, X } from 'lucide-react';
 import {
-  appendConversationMessage,
+  ApiError,
+  Citation,
+  DocumentResponse,
+  SessionResponse,
+  deleteDocument,
+  errorMessage,
   getConversation,
-  hasConversationAuth,
-} from '@/lib/conversations';
+  getSession,
+  listDocuments,
+  listSessionConversations,
+  parseApiDate,
+  sendChat,
+  uploadDocument,
+} from '@/lib/api';
+import { useRequireAuth } from '@/lib/auth';
+
+interface ChatItem {
+  key: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations: Citation[];
+  createdAt: Date;
+  /** Assistant bubble showing a failed request's message. */
+  isError?: boolean;
+}
+
+interface UploadItem {
+  key: string;
+  name: string;
+  status: 'uploading' | 'failed';
+  error?: string;
+}
+
+let keySeq = 0;
+const nextKey = () => `local-${++keySeq}`;
 
 export default function NotebookDetail({ params }: { params: { id: string } }) {
   const router = useRouter();
-  const [notebook, setNotebook] = useState<Notebook | null>(null);
-  const [isMounted, setIsMounted] = useState(false);
+  const authReady = useRequireAuth();
+  const sessionId = Number(params.id);
+
+  const [session, setSession] = useState<SessionResponse | null>(null);
+  const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [documents, setDocuments] = useState<DocumentResponse[]>([]);
+  const [uploads, setUploads] = useState<UploadItem[]>([]);
+  const [readyIds, setReadyIds] = useState<Set<number>>(new Set());
+  const [messages, setMessages] = useState<ChatItem[]>([]);
+  const [conversationId, setConversationId] = useState<string | null>(null);
   const [chatInput, setChatInput] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
-  const [isSummarizing, setIsSummarizing] = useState(false);
-  const [serverConversation, setServerConversation] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const isUploading = uploads.some((u) => u.status === 'uploading');
+
+  const refreshSources = useCallback(async () => {
+    const [nextSession, nextDocuments] = await Promise.all([getSession(sessionId), listDocuments(sessionId)]);
+    setSession(nextSession);
+    setDocuments(nextDocuments);
+  }, [sessionId]);
 
   useEffect(() => {
+    if (!authReady) return;
+    if (!Number.isInteger(sessionId) || sessionId <= 0) {
+      setNotFound(true);
+      return;
+    }
     let active = true;
-    const loadNotebook = async () => {
-      setIsMounted(true);
-      if (hasConversationAuth()) {
-        try {
-          const conversation = await getConversation(params.id);
+    (async () => {
+      try {
+        const [nextSession, nextDocuments, conversations] = await Promise.all([
+          getSession(sessionId),
+          listDocuments(sessionId),
+          listSessionConversations(sessionId),
+        ]);
+        if (!active) return;
+        setSession(nextSession);
+        setDocuments(nextDocuments);
+        const latest = conversations[0];
+        if (latest) {
+          const detail = await getConversation(latest.id);
           if (!active) return;
-          const localNotebook = store.getNotebook(params.id);
-          setServerConversation(true);
-          setNotebook({
-            id: conversation.id,
-            title: conversation.title || 'New conversation',
-            icon: localNotebook?.icon || '💬',
-            color: localNotebook?.color || '#1e3a8a',
-            createdAt: conversation.created_at,
-            sources: localNotebook?.sources || [],
-            chatHistory: conversation.messages.map((message) => ({
-              role: message.role,
-              content: message.content,
-              timestamp: message.created_at,
-              sources: message.sources || undefined,
+          setConversationId(detail.id);
+          setMessages(
+            detail.messages.map((m) => ({
+              key: m.id,
+              role: m.role,
+              content: m.content,
+              citations: m.citations ?? [],
+              createdAt: parseApiDate(m.created_at),
             })),
-            summary: (() => {
-              const assistantMessages = conversation.messages.filter((message) => message.role === 'assistant');
-              return assistantMessages[assistantMessages.length - 1]?.content || '';
-            })(),
-          });
-          return;
-        } catch (error) {
-          console.error('Failed to load conversation', error);
+          );
         }
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 404) setNotFound(true);
+        else setLoadError(errorMessage(err));
       }
-
-      const localNotebook = store.getNotebook(params.id);
-      if (!active) return;
-      if (!localNotebook) router.push('/');
-      else setNotebook(localNotebook);
+    })();
+    return () => {
+      active = false;
     };
-    loadNotebook();
-    return () => { active = false; };
-  }, [params.id, router]);
+  }, [authReady, sessionId]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [notebook?.chatHistory]);
-
-  const updateNotebookState = (updates: Partial<Notebook>) => {
-    if (!notebook) return;
-    if (serverConversation) {
-      setNotebook((current) => current ? { ...current, ...updates } : current);
-      return;
-    }
-    const updated = store.updateNotebook(notebook.id, updates);
-    if (updated) setNotebook(updated);
-  };
+  }, [messages, isGenerating]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!e.target.files || !e.target.files.length) return;
-    const file = e.target.files[0];
-    if (file.type !== 'application/pdf') {
-      alert("Only PDF files are currently supported in this demo.");
-      return;
-    }
-
-    try {
-      // 1. Extract Text
-      const extractedText = await extractTextFromPdf(file);
-      
-      const newSource: Source = {
-        id: uuidv4(),
-        name: file.name,
-        type: 'pdf',
-        content: extractedText
-      };
-
-      const updatedSources = [...(notebook?.sources || []), newSource];
-      updateNotebookState({ sources: updatedSources });
-      
-      // 2. Generate Summary if first source
-      if (updatedSources.length === 1 && !notebook?.summary) {
-        generateSummary(updatedSources);
-      }
-    } catch (error) {
-      console.error("Failed to extract PDF", error);
-      alert("Failed to parse PDF.");
-    }
-    
-    // reset input
+    const files = Array.from(e.target.files ?? []);
     e.target.value = '';
-  };
+    if (!files.length) return;
 
-  const generateSummary = async (sources: Source[]) => {
-    setIsSummarizing(true);
-    try {
-      let combinedContext = sources.map(s => `Document: ${s.name}\n\n${s.content}`).join('\n\n---\n\n');
-      
-      // Enforce a strict character limit to prevent 413 Payload Too Large errors from Next.js server
-      // and Context Length Exceeded errors from the LLM. 8,000 chars is roughly ~2,000 tokens.
-      if (combinedContext.length > 8000) {
-        combinedContext = combinedContext.slice(0, 8000) + "\n\n[...TRUNCATED DUE TO LENGTH...]";
-      }
-      
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          system: "You are summarizing a user-uploaded document. Cover title, authors, problem, methods, results, and conclusion as ## / ### headings with bullet points. Never dump the paper into one Section/Content table. Use a table only for numeric metrics.",
-          messages: [{ role: 'user', content: `<documents>\n${combinedContext}\n</documents>\n\nPlease provide a structured markdown summary of these documents.` }]
-        })
-      });
+    const items = files.map((file) => ({ file, key: nextKey() }));
+    setUploads((current) => [
+      ...current,
+      ...items.map(({ file, key }) => ({ key, name: file.name, status: 'uploading' as const })),
+    ]);
 
-      if (response.ok) {
-        const data = await response.json();
-        const summaryText = data.content?.[0]?.text || "No summary generated.";
-        updateNotebookState({ summary: summaryText });
-      } else {
-        const err = await response.json();
-        console.error("Summary error:", err);
-        updateNotebookState({ summary: `Error generating summary: ${err.error}` });
+    // One at a time: each upload embeds the PDF and updates the notebook summary.
+    for (const { file, key } of items) {
+      try {
+        if (!file.name.toLowerCase().endsWith('.pdf')) {
+          throw new Error('Only PDF files are supported.');
+        }
+        const result = await uploadDocument(sessionId, file);
+        setUploads((current) => current.filter((u) => u.key !== key));
+        setReadyIds((current) => new Set(current).add(result.document_id));
+        await refreshSources();
+      } catch (err) {
+        setUploads((current) =>
+          current.map((u) => (u.key === key ? { ...u, status: 'failed', error: errorMessage(err) } : u)),
+        );
       }
-    } catch (error) {
-      console.error("Error generating summary:", error);
-    } finally {
-      setIsSummarizing(false);
     }
   };
 
   const handleSendMessage = async () => {
-    if (!chatInput.trim() || !notebook) return;
-    const activeSources = notebook.sources;
-    if (activeSources.length === 0 && !serverConversation) return;
+    const query = chatInput.trim();
+    if (!query || isGenerating || documents.length === 0) return;
 
-    const newMessage: ChatMessage = {
-      role: 'user',
-      content: chatInput.trim(),
-      timestamp: new Date().toISOString()
-    };
-
-    const updatedHistory = [...notebook.chatHistory, newMessage];
-    updateNotebookState({ chatHistory: updatedHistory });
+    setMessages((current) => [
+      ...current,
+      { key: nextKey(), role: 'user', content: query, citations: [], createdAt: new Date() },
+    ]);
     setChatInput('');
     setIsGenerating(true);
 
     try {
-      if (serverConversation) {
-        await appendConversationMessage(params.id, {
-          role: 'user',
-          content: newMessage.content,
-        });
-      }
-      let combinedContext = activeSources.map(s => `Document: ${s.name}\n\n${s.content}`).join('\n\n---\n\n');
-      if (combinedContext.length > 8000) {
-        combinedContext = combinedContext.slice(0, 8000) + "\n\n[...TRUNCATED DUE TO LENGTH...]";
-      }
-      
-      const apiMessages = updatedHistory.map(m => ({
-        role: m.role,
-        content: m.content
-      }));
-
-      // Inject context into the last user message
-      const lastMsgIndex = apiMessages.length - 1;
-      apiMessages[lastMsgIndex].content = `<documents>\n${combinedContext}\n</documents>\n\n${apiMessages[lastMsgIndex].content}`;
-
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          system: "You are a helpful assistant analyzing user documents. Base your answers ONLY on the provided <documents>. If the answer is not in the documents, say so. Always answer with ## headings and bullet lists. Do not write paragraphs. Do not put the whole paper in one table. Use a markdown table only for numeric metrics, with each row on its own line.",
-          messages: apiMessages
-        })
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        const aiMsg: ChatMessage = {
+      const result = await sendChat(sessionId, query, conversationId);
+      setConversationId(result.conversation_id);
+      setMessages((current) => [
+        ...current,
+        {
+          key: nextKey(),
           role: 'assistant',
-          content: data.content?.[0]?.text || "No response.",
-          timestamp: new Date().toISOString()
-        };
-        if (serverConversation) {
-          await appendConversationMessage(params.id, {
-            role: 'assistant',
-            content: aiMsg.content,
-          });
-        }
-        updateNotebookState({ 
-          chatHistory: [...updatedHistory, aiMsg],
-          summary: aiMsg.content // Pipe chat responses into the Studio Note reactively
-        });
-      } else {
-        const err = await response.json();
-        updateNotebookState({ chatHistory: [...updatedHistory, { role: 'assistant', content: `Error: ${err.error}`, timestamp: new Date().toISOString() }] });
-      }
-    } catch (error) {
-      console.error("Chat error:", error);
+          content: result.response,
+          citations: result.citations,
+          createdAt: new Date(),
+        },
+      ]);
+    } catch (err) {
+      setMessages((current) => [
+        ...current,
+        { key: nextKey(), role: 'assistant', content: errorMessage(err), citations: [], createdAt: new Date(), isError: true },
+      ]);
     } finally {
       setIsGenerating(false);
     }
   };
 
-  const handleDeleteSource = (id: string) => {
-    if (!notebook) return;
-    const filtered = notebook.sources.filter(s => s.id !== id);
-    updateNotebookState({ sources: filtered });
+  const handleDeleteSource = async (doc: DocumentResponse) => {
+    if (!confirm(`Remove "${doc.filename}" from this notebook?`)) return;
+    try {
+      await deleteDocument(sessionId, doc.id);
+      await refreshSources();
+    } catch (err) {
+      setLoadError(errorMessage(err));
+    }
   };
 
-  if (!isMounted || !notebook) return <div className="min-h-screen bg-[#1a1a2e]" />;
+  // Step 3 opens the PDF viewer at the cited page.
+  const handleCite = useCallback((citation: Citation) => {
+    console.log('cite', citation);
+  }, []);
+
+  if (!authReady) return <div className="min-h-screen bg-[#1a1a2e]" />;
+
+  if (notFound) {
+    return (
+      <div className="min-h-screen bg-[#1a1a2e] text-neutral-300 flex flex-col items-center justify-center text-center px-4">
+        <FileText className="w-12 h-12 text-neutral-600 mb-4" />
+        <h1 className="text-lg font-medium text-white mb-2">Notebook not found</h1>
+        <p className="text-sm text-neutral-400 mb-6">It may have been deleted, or it belongs to another account.</p>
+        <button
+          onClick={() => router.push('/dashboard')}
+          className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium transition-all"
+        >
+          Back to notebooks
+        </button>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <div className="min-h-screen bg-[#1a1a2e] flex items-center justify-center">
+        {loadError ? (
+          <p className="text-sm text-red-300 bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-3">{loadError}</p>
+        ) : (
+          <div className="w-8 h-8 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
+        )}
+      </div>
+    );
+  }
+
+  const hasSources = documents.length > 0;
+  const firstSourceName = documents[documents.length - 1]?.filename;
 
   return (
     <div className="flex flex-col h-screen bg-[#1a1a2e] text-neutral-300 overflow-hidden font-sans">
       {/* Top Navbar */}
       <header className="flex-none h-14 border-b border-white/10 flex items-center justify-between px-4 bg-[#1a1a2e] z-10 shadow-sm">
         <div className="flex items-center gap-3">
-          <button onClick={() => router.push('/')} className="p-1.5 hover:bg-white/10 rounded-md transition-colors mr-2">
+          <button onClick={() => router.push('/dashboard')} className="p-1.5 hover:bg-white/10 rounded-md transition-colors mr-2">
             <ArrowLeft className="w-5 h-5 text-neutral-400 hover:text-white" />
           </button>
-          <div className="text-xl flex items-center justify-center">
-            {notebook.icon}
-          </div>
+          <div className="text-xl flex items-center justify-center">📓</div>
           <h1 className="text-sm font-semibold tracking-tight text-white/90 truncate max-w-xs cursor-text hover:bg-white/5 px-2 py-1 rounded">
-            {notebook.title}
+            {session.name}
           </h1>
         </div>
-        
+
         <div className="flex items-center gap-3">
-          <button className="hidden sm:flex items-center gap-2 text-xs font-semibold px-3 py-1.5 border border-white/20 rounded-full hover:bg-white/10 transition-colors text-white/90">
+          <button
+            onClick={() => router.push('/dashboard')}
+            className="hidden sm:flex items-center gap-2 text-xs font-semibold px-3 py-1.5 border border-white/20 rounded-full hover:bg-white/10 transition-colors text-white/90"
+          >
             <Plus className="w-3.5 h-3.5" />
             Create notebook
           </button>
@@ -269,9 +258,18 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
         </div>
       </header>
 
+      {loadError && (
+        <div className="flex-none flex items-center justify-between gap-4 bg-red-500/10 border-b border-red-500/20 px-4 py-2">
+          <p className="text-red-300 text-xs">{loadError}</p>
+          <button onClick={() => setLoadError(null)} className="p-1 hover:bg-white/10 rounded-md text-red-300" title="Dismiss">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* 3-Panel Workspace */}
       <main className="flex-1 flex overflow-hidden">
-        
+
         {/* PANEL 1: SOURCES */}
         <section className="w-72 sm:w-80 border-r border-white/10 flex flex-col bg-[#141424]">
           <div className="p-4 border-b border-white/5">
@@ -281,26 +279,34 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
                 <FileText className="w-4 h-4" />
               </button>
             </div>
-            
-            <button 
+
+            <button
               className="w-full flex items-center gap-2 justify-center py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-sm font-medium transition-colors text-white/80"
-              onClick={() => document.getElementById('file-upload')?.click()}
+              onClick={() => fileInputRef.current?.click()}
             >
               <Plus className="w-4 h-4" /> Add sources
             </button>
-            <input type="file" id="file-upload" className="hidden" accept=".pdf" onChange={handleFileUpload} />
+            <input
+              ref={fileInputRef}
+              type="file"
+              id="file-upload"
+              className="hidden"
+              accept=".pdf,application/pdf"
+              multiple
+              onChange={handleFileUpload}
+            />
           </div>
 
           <div className="p-4 flex-1 overflow-y-auto">
             <div className="relative mb-4">
               <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
-              <input 
-                type="text" 
-                placeholder="Search the web for new sources" 
+              <input
+                type="text"
+                placeholder="Search the web for new sources"
                 className="w-full bg-black/40 border border-white/10 rounded-lg pl-9 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-white/30 transition-colors"
               />
             </div>
-            
+
             <div className="flex items-center justify-between mb-3 px-1">
               <div className="flex items-center gap-2 text-xs font-medium text-neutral-400">
                 <CheckSquare className="w-3.5 h-3.5 text-blue-500" /> Select all
@@ -308,33 +314,68 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
             </div>
 
             <ul className="space-y-1">
-              {notebook.sources.map(source => (
-                <li key={source.id} className="group flex items-center justify-between px-3 py-2 rounded-lg hover:bg-white/5 cursor-pointer transition-colors">
+              {uploads.map((upload) => (
+                <li key={upload.key} className="flex items-start justify-between px-3 py-2 rounded-lg bg-white/5">
+                  <div className="flex items-start gap-3 overflow-hidden">
+                    {upload.status === 'uploading' ? (
+                      <div className="w-4 h-4 mt-1 border-2 border-blue-500 border-t-transparent rounded-full animate-spin flex-shrink-0" />
+                    ) : (
+                      <div className="w-6 h-6 bg-red-500/20 text-red-400 rounded flex items-center justify-center flex-shrink-0">
+                        <File className="w-3.5 h-3.5" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <span className="block text-sm font-medium text-white/80 truncate">{upload.name}</span>
+                      <span className={`block text-[11px] ${upload.status === 'failed' ? 'text-red-400' : 'text-neutral-500'}`}>
+                        {upload.status === 'uploading' ? 'Uploading and indexing…' : upload.error}
+                      </span>
+                    </div>
+                  </div>
+                  {upload.status === 'failed' && (
+                    <button
+                      onClick={() => setUploads((current) => current.filter((u) => u.key !== upload.key))}
+                      className="p-1 hover:bg-white/10 rounded text-neutral-400 hover:text-white"
+                      title="Dismiss"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </li>
+              ))}
+              {documents.map((doc) => (
+                <li key={doc.id} className="group flex items-center justify-between px-3 py-2 rounded-lg hover:bg-white/5 cursor-pointer transition-colors">
                   <div className="flex items-center gap-3 overflow-hidden">
                     <CheckSquare className="w-4 h-4 text-blue-500 flex-shrink-0" />
                     <div className="w-6 h-6 bg-yellow-500/20 text-yellow-500 rounded flex items-center justify-center flex-shrink-0">
                       <File className="w-3.5 h-3.5" />
                     </div>
-                    <span className="text-sm font-medium text-white/80 truncate">{source.name}</span>
+                    <div className="min-w-0">
+                      <span className="block text-sm font-medium text-white/80 truncate">{doc.filename}</span>
+                      <span className="block text-[11px] text-neutral-500">
+                        {doc.page_count != null ? `${doc.page_count} ${doc.page_count === 1 ? 'page' : 'pages'}` : 'Not indexed'}
+                        {readyIds.has(doc.id) && <span className="text-emerald-400"> · Ready</span>}
+                      </span>
+                    </div>
                   </div>
-                  <button 
-                    onClick={() => handleDeleteSource(source.id)}
+                  <button
+                    onClick={() => handleDeleteSource(doc)}
                     className="opacity-0 group-hover:opacity-100 p-1 hover:bg-white/10 rounded text-neutral-400 hover:text-red-400 transition-all"
+                    title="Remove source"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </li>
               ))}
-              {notebook.sources.length === 0 && (
+              {documents.length === 0 && uploads.length === 0 && (
                 <p className="text-xs text-neutral-500 text-center py-6">No sources added yet.</p>
               )}
             </ul>
           </div>
-          
+
           <div className="p-4 border-t border-white/5">
-            <button 
+            <button
               className="w-full flex items-center justify-center gap-2 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-bold shadow-[0_0_10px_rgba(37,99,235,0.2)] transition-all"
-              onClick={() => document.getElementById('file-upload')?.click()}
+              onClick={() => fileInputRef.current?.click()}
             >
               <Upload className="w-4 h-4" /> Upload PDF
             </button>
@@ -349,9 +390,9 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
               <button className="p-1 hover:bg-white/10 rounded text-neutral-400"><Sliders className="w-4 h-4" /></button>
             </div>
           </div>
-          
+
           <div className="flex-1 overflow-y-auto p-4 space-y-6">
-            {notebook.chatHistory.length === 0 ? (
+            {messages.length === 0 && !isGenerating ? (
               <div className="h-full flex flex-col items-center justify-center text-center px-4">
                 <div className="w-16 h-16 bg-blue-600/10 text-blue-500 rounded-full flex items-center justify-center mb-4">
                   <Globe className="w-8 h-8" />
@@ -362,24 +403,35 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
                 </p>
               </div>
             ) : (
-              notebook.chatHistory.map((msg, idx) => (
-                <div key={idx} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
-                  <div className={`max-w-[85%] rounded-2xl px-4 py-3 ${msg.role === 'user' ? 'bg-neutral-800 text-white rounded-br-sm' : 'bg-transparent border border-white/10 text-neutral-200 rounded-bl-sm'}`}>
-                    <MarkdownContent content={msg.content} />
+              messages.map((msg) => (
+                <div key={msg.key} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+                  <div
+                    className={`max-w-[85%] rounded-2xl px-4 py-3 ${
+                      msg.role === 'user'
+                        ? 'bg-neutral-800 text-white rounded-br-sm'
+                        : msg.isError
+                          ? 'bg-red-500/10 border border-red-500/20 text-red-300 rounded-bl-sm'
+                          : 'bg-transparent border border-white/10 text-neutral-200 rounded-bl-sm'
+                    }`}
+                  >
+                    {msg.isError ? (
+                      <p className="text-sm">{msg.content}</p>
+                    ) : (
+                      <MarkdownContent
+                        content={msg.content}
+                        citations={msg.role === 'assistant' ? msg.citations : undefined}
+                        onCite={handleCite}
+                      />
+                    )}
                   </div>
-                  {msg.role === 'assistant' && msg.sources?.length ? (
-                    <span className="text-[10px] text-blue-300/70 mt-1 px-1">
-                      Sources: {msg.sources.map((source) => String(source.chunk_id || source.document_id || 'reference')).join(', ')}
-                    </span>
-                  ) : null}
                   <span className="text-[10px] text-neutral-500 mt-1 px-1">
-                    {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    {msg.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                   </span>
                 </div>
               ))
             )}
             {isGenerating && (
-              <div className="flex items-start">
+              <div className="flex items-start" aria-live="polite" aria-label="Generating answer">
                 <div className="max-w-[85%] rounded-2xl px-4 py-3 bg-transparent border border-white/10 text-neutral-400 rounded-bl-sm flex items-center gap-2">
                   <div className="w-2 h-2 bg-blue-500 rounded-full animate-bounce"></div>
                   <div className="w-2 h-2 bg-blue-500 rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></div>
@@ -401,8 +453,8 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
                     handleSendMessage();
                   }
                 }}
-                disabled={notebook.sources.length === 0 && !serverConversation}
-                placeholder={notebook.sources.length === 0 && !serverConversation ? "Upload a PDF to start chatting..." : "Ask a question or create something"}
+                disabled={!hasSources}
+                placeholder={hasSources ? "Ask a question or create something" : "Upload a PDF to start chatting..."}
                 className="w-full bg-transparent border-none px-4 py-4 text-sm text-white resize-none outline-none min-h-[56px] max-h-32"
                 rows={1}
               />
@@ -412,10 +464,10 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
                   <button className="p-2 hover:bg-white/10 rounded-full text-neutral-400 transition-colors"><Globe className="w-4 h-4" /></button>
                   <button className="p-2 hover:bg-white/10 rounded-full text-neutral-400 transition-colors"><Mic className="w-4 h-4" /></button>
                 </div>
-                <button 
+                <button
                   onClick={handleSendMessage}
-                  disabled={!chatInput.trim() || (notebook.sources.length === 0 && !serverConversation) || isGenerating}
-                  className={`p-2 rounded-full flex items-center justify-center transition-all ${chatInput.trim() && (notebook.sources.length > 0 || serverConversation) && !isGenerating ? 'bg-blue-600 text-white hover:bg-blue-500' : 'bg-white/5 text-neutral-500'}`}
+                  disabled={!chatInput.trim() || !hasSources || isGenerating}
+                  className={`p-2 rounded-full flex items-center justify-center transition-all ${chatInput.trim() && hasSources && !isGenerating ? 'bg-blue-600 text-white hover:bg-blue-500' : 'bg-white/5 text-neutral-500'}`}
                 >
                   <Send className="w-4 h-4" />
                 </button>
@@ -423,7 +475,7 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
             </div>
             <div className="mt-2 text-center">
               <span className="text-[10px] font-medium text-neutral-500 bg-white/5 px-2 py-0.5 rounded-full">
-                {notebook.sources.length} active sources
+                {documents.length} active {documents.length === 1 ? 'source' : 'sources'}
               </span>
             </div>
           </div>
@@ -438,17 +490,18 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
               <span className="text-white/80">Note</span>
             </div>
           </div>
-          
+
           <div className="flex-1 overflow-y-auto p-6">
-            {isSummarizing ? (
+            {isUploading && !session.current_summary ? (
               <div className="flex flex-col items-center justify-center h-full text-neutral-400 space-y-4">
                 <div className="w-8 h-8 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
                 <p className="text-sm">Generating summary...</p>
               </div>
-            ) : notebook.summary ? (
+            ) : session.current_summary ? (
               <div className="prose prose-invert prose-sm md:prose-base prose-headings:text-white/90 prose-p:text-neutral-300 prose-li:text-neutral-300 max-w-none">
-                <h1 className="text-2xl font-bold mb-6 pb-2 border-b border-white/10">{notebook.sources[0]?.name || notebook.title}</h1>
-                <MarkdownContent content={notebook.summary} />
+                <h1 className="text-2xl font-bold mb-6 pb-2 border-b border-white/10">{firstSourceName || session.name}</h1>
+                <MarkdownContent content={session.current_summary} />
+                {isUploading && <p className="text-xs text-neutral-500">Updating summary…</p>}
               </div>
             ) : (
               <div className="h-full flex flex-col items-center justify-center text-center">
@@ -457,7 +510,7 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
               </div>
             )}
           </div>
-          
+
           <div className="p-4 border-t border-white/5 bg-[#1a1a2e] flex-none flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs text-neutral-500 hover:text-neutral-300 cursor-pointer transition-colors">
               <Info className="w-3.5 h-3.5" /> Saved responses are view only

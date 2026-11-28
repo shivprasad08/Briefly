@@ -3,7 +3,7 @@ import os
 import re
 import unicodedata
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, List, Optional
 from uuid import UUID
@@ -11,7 +11,7 @@ from uuid import UUID
 from langchain_groq import ChatGroq
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
-from sqlalchemy import delete
+from sqlalchemy import delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -337,36 +337,48 @@ async def session_has_chunks(session_db: AsyncSession, session_id: int) -> bool:
     return result.first() is not None
 
 
-def format_instruction_for(query: str) -> str:
-    query_lower = query.lower()
-    if "table" in query_lower:
-        return """
+ANSWER_STYLE = """Answer style:
+- By default, write short, plain prose paragraphs. Put the [n] citation right after each claim.
+- Never start the answer with a heading.
+- Use a bullet list only if the question asks for a list or the answer is genuinely list-shaped (3 or more parallel items).
+- Use headings only for long answers (roughly 200+ words) or when the user asks for structure or sections.
+- Never summarize a document as one two-column Section/Content table."""
 
-IMPORTANT: Include a proper markdown table (each row on its own line):
+TABLE_RULE = """The user asked for a table. Include a GitHub-flavored markdown table with a header row and a |---|---| separator, every row on its own line:
 | Column Header 1 | Column Header 2 |
 |---|---|
 | Row 1 Col 1 | Row 1 Col 2 |
+Put [n] citations inside the cells they support. Do not put the table on one line."""
 
-Also use headings and bullets around the table. Do not put the table on one line."""
-    if "bullet" in query_lower or "list" in query_lower:
-        return "\n\nIMPORTANT: Format your answer as a bullet-point list under short headings."
-    if "paragraph" in query_lower or "prose" in query_lower:
-        return "\n\nIMPORTANT: Format your answer as one cohesive paragraph."
-    if "detail" in query_lower or "comprehensive" in query_lower:
-        return "\n\nIMPORTANT: Provide a detailed answer using headings, bullets, and a table only if it helps scan the facts."
-    if "brief" in query_lower or "concise" in query_lower or "short" in query_lower:
-        return "\n\nIMPORTANT: Keep your answer brief: a heading plus 3-5 bullets."
-    if "lines" in query_lower:
-        match = re.search(r"(\d+)\s+lines?", query_lower)
+
+def _asks(pattern: str, query: str) -> bool:
+    return re.search(pattern, query, re.IGNORECASE) is not None
+
+
+def format_instruction_for(query: str) -> str:
+    """Answer-style rules for the prompt: prose by default, structure only when asked."""
+    extra = ""
+    if _asks(r"\btables?\b", query):
+        extra = TABLE_RULE
+    elif _asks(r"\b(bullets?|bullet[- ]points?|lists?|enumerate|itemi[sz]e)\b", query):
+        extra = (
+            "The user asked for a list. Answer as a bullet list (one short lead-in "
+            "sentence is fine), with [n] after each item's claim."
+        )
+    elif _asks(r"\b(paragraph|prose)\b", query):
+        extra = "The user asked for prose. Answer as one cohesive paragraph."
+    elif _asks(r"\b(brief|briefly|concise|short|tl;?dr)\b", query):
+        extra = "The user asked for a short answer. Answer in 1-3 sentences, with no headings or bullets."
+    elif _asks(r"\b(detail|detailed|details|comprehensive|in[- ]depth)\b", query):
+        extra = (
+            "The user asked for detail. Be thorough; headings are fine if the answer "
+            "runs past ~200 words, but still don't open with one."
+        )
+    else:
+        match = re.search(r"(\d+)\s+lines?\b", query, re.IGNORECASE)
         if match:
-            return f"\n\nIMPORTANT: Provide your answer in exactly {match.group(1)} lines or fewer."
-    return """
-
-IMPORTANT formatting rules:
-- Use GitHub-flavored Markdown with ## headings and bullet lists.
-- Do not write paragraphs.
-- Never summarize a paper as one Section/Content table.
-- If you use a table (metrics only), each row must be on its own line with a header and |---|---| separator."""
+            extra = f"Answer in {match.group(1)} lines or fewer."
+    return "\n\n" + ANSWER_STYLE + ("\n\n" + extra if extra else "")
 
 
 def build_chat_prompt(query: str, sources: List[dict]) -> str:
@@ -406,6 +418,22 @@ async def _load_sources(session_db: AsyncSession, chunks: List[Chunk]) -> List[d
     ]
 
 
+async def _next_message_times(session_db: AsyncSession, conversation_id: UUID) -> tuple[datetime, datetime]:
+    """Two timestamps after every existing message in the conversation, in order."""
+    tick = timedelta(microseconds=1)
+    latest = (
+        await session_db.execute(
+            select(func.max(ConversationMessage.created_at)).where(
+                ConversationMessage.conversation_id == conversation_id
+            )
+        )
+    ).scalar_one_or_none()
+    asked_at = datetime.utcnow()
+    if latest is not None and asked_at <= latest:
+        asked_at = latest + tick
+    return asked_at, asked_at + tick
+
+
 async def chat_with_documents(
     session_id: int,
     query: str,
@@ -429,10 +457,12 @@ async def chat_with_documents(
                 )
             )
         ).scalar_one_or_none()
-        if conversation is None:
+        if conversation is None or conversation.session_id not in (None, session_id):
             raise ValueError("Conversation not found")
+        if conversation.session_id is None:
+            conversation.session_id = session_id  # adopt an older, unlinked chat
     else:
-        conversation = Conversation(user_id=user_id)
+        conversation = Conversation(user_id=user_id, session_id=session_id)
         session_db.add(conversation)
         await session_db.flush()
 
@@ -456,11 +486,15 @@ async def chat_with_documents(
                 {"chunk_id": str(s["chunk_id"]), "document_id": s["document_id"]} for s in sources
             ]
 
+    # History is ordered by created_at. The system clock can be coarse (Windows
+    # ticks every few ms), so make timestamps strictly increase per conversation.
+    asked_at, answered_at = await _next_message_times(session_db, conversation.id)
     session_db.add(
         ConversationMessage(
             conversation_id=conversation.id,
             role=ConversationMessageRole.USER,
             content=query,
+            created_at=asked_at,
         )
     )
     session_db.add(
@@ -470,11 +504,12 @@ async def chat_with_documents(
             content=answer,
             sources=sources_meta or None,
             citations=citations,
+            created_at=answered_at,
         )
     )
     if conversation.title is None:
         conversation.title = " ".join(query.split()[:6])[:80] or "New conversation"
-    conversation.updated_at = datetime.utcnow()
+    conversation.updated_at = answered_at
     session_db.add(conversation)
     await session_db.commit()
 

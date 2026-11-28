@@ -41,7 +41,7 @@ const data = {
   company: {
     name: 'Meeting Assistant',
     description:
-      'Context-aware RAG workspace for meeting insights and document chat. Powered by Groq Llama 3.1 and FAISS vector search.',
+      'Context-aware RAG workspace for document chat, with answers that cite the exact page of your PDFs.',
     logo: '/logo.webp',
   },
 };

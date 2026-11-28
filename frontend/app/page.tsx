@@ -7,6 +7,8 @@ import { Footer7 } from "@/components/ui/footer";
 import { CanvasRevealEffect } from "@/components/ui/canvas-reveal-effect";
 import AuthForm from "@/components/auth-form";
 import { motion } from "framer-motion";
+import { logout } from "@/lib/api";
+import { isLoggedIn as hasToken } from "@/lib/auth";
 
 const MotionDiv = motion.div as any;
 
@@ -16,19 +18,14 @@ export default function HomePage() {
 
   useEffect(() => {
     if (typeof window !== "undefined") {
-      const token = localStorage.getItem("access_token");
-      setIsLoggedIn(Boolean(token));
+      setIsLoggedIn(hasToken());
     }
   }, []);
 
   const handleGoToDashboard = () => router.push("/dashboard");
 
-  const handleLogout = () => {
-    localStorage.removeItem("access_token");
-    localStorage.removeItem("refresh_token");
-    localStorage.removeItem("isLoggedIn");
-    localStorage.removeItem("user_id");
-    localStorage.removeItem("user_email");
+  const handleLogout = async () => {
+    await logout();
     setIsLoggedIn(false);
   };
 

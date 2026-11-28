@@ -8,9 +8,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 
 // Typed motion helpers to sidestep noisy className inference issues from framer-motion typings
 // Cast to any to keep JSX props like className happy in TS
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 const MotionDiv = motion.div as any;
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 const MotionSpan = motion.span as any;
 
 // Radix + utility types for speech recognition
@@ -284,6 +282,7 @@ const ImageViewDialog: React.FC<ImageViewDialogProps> = ({ imageUrl, onClose }) 
           transition={{ duration: 0.2, ease: 'easeOut' }}
           className="relative bg-[#1F2023] rounded-2xl overflow-hidden shadow-2xl"
         >
+          {/* eslint-disable-next-line @next/next/no-img-element -- local blob: preview, next/image can't optimise it */}
           <img src={imageUrl} alt="Full preview" className="w-full max-h-[80vh] object-contain rounded-2xl" />
         </MotionDiv>
       </DialogContent>
@@ -590,6 +589,7 @@ export const PromptInputBox = React.forwardRef((props: PromptInputBoxProps, ref:
     const droppedFiles = Array.from(e.dataTransfer.files);
     const imageFiles = droppedFiles.filter((file) => isImageFile(file));
     if (imageFiles.length > 0) processFile(imageFiles[0]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- processFile only uses state setters
   }, []);
 
   const handleRemoveFile = (index: number) => {
@@ -613,6 +613,7 @@ export const PromptInputBox = React.forwardRef((props: PromptInputBoxProps, ref:
         }
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- processFile only uses state setters
   }, []);
 
   React.useEffect(() => {
@@ -682,6 +683,7 @@ export const PromptInputBox = React.forwardRef((props: PromptInputBoxProps, ref:
                     className="w-16 h-16 rounded-xl overflow-hidden cursor-pointer transition-all duration-300"
                     onClick={() => openImageModal(filePreviews[file.name])}
                   >
+                    {/* eslint-disable-next-line @next/next/no-img-element -- local blob: preview, next/image can't optimise it */}
                     <img src={filePreviews[file.name]} alt={file.name} className="h-full w-full object-cover" />
                     <button
                       onClick={(e) => {
