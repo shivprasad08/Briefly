@@ -1,5 +1,6 @@
-import os
 import hashlib
+import logging
+import os
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -8,14 +9,16 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from fastapi import FastAPI, Depends, UploadFile, File, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
-from sqlalchemy import update
+from sqlalchemy import delete, update
 from models import (
     User,
     Session as DBSession,
     Document,
+    Chunk,
     ChatMessage,
     RefreshToken,
     Conversation,
@@ -23,8 +26,17 @@ from models import (
     ConversationMessageRole,
     PasswordResetToken,
 )
-from database import init_db, get_session, close_db
-from service import ingest_pdf, chat_with_documents
+from database import init_db, get_session, close_db, require_postgres
+from embeddings import EmbeddingUnavailableError
+from service import UnreadablePDFError
+from service import (
+    absolute_storage_path,
+    chat_with_documents,
+    ingest_pdf,
+    new_document_file_path,
+    resolve_document_path,
+    safe_filename,
+)
 from auth import (
     verify_password, get_password_hash, create_access_token, verify_token,
     create_refresh_token, hash_refresh_token, verify_refresh_token
@@ -38,11 +50,39 @@ from google.auth.transport import requests as google_requests
 
 
 # Lifespan startup
+logger = logging.getLogger("briefly.api")
+
+UPLOAD_FAILED_MESSAGE = "Couldn't process this PDF. Please try again or use another file."
+CHAT_FAILED_MESSAGE = "Something went wrong answering this question."
+
+
+async def discard_failed_upload(session: AsyncSession, document_id: int, file_path: Path) -> None:
+    """Remove every trace of a failed upload: chunks, Document row and stored file.
+
+    The session may be in a failed transaction (e.g. a DB error during flush), so
+    roll back first. Cleanup problems are logged, never raised over the real error.
+    """
+    try:
+        await session.rollback()
+        await session.execute(delete(Chunk).where(Chunk.document_id == document_id))
+        await session.execute(delete(Document).where(Document.id == document_id))
+        await session.commit()
+    except Exception:
+        logger.exception("Could not delete rows for failed upload %s", document_id)
+        await session.rollback()
+    finally:
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not delete file for failed upload %s", document_id)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize database on startup."""
     try:
         print("[*] FastAPI startup...")
+        require_postgres()
         await init_db()
         print("[OK] Startup complete, server ready!")
     except Exception as e:
@@ -174,14 +214,25 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
 
 
+class Citation(BaseModel):
+    n: int
+    document_id: int
+    filename: str
+    page: int | None
+    chunk_id: int
+    quote: str
+
+
 class ChatResponse(BaseModel):
     response: str
     conversation_id: str
+    citations: list[Citation] = []
 
 
 class DocumentResponse(BaseModel):
     id: int
     filename: str
+    page_count: int | None = None
     upload_timestamp: datetime
 
     class Config:
@@ -193,6 +244,8 @@ class MessageResponse(BaseModel):
     role: str
     content: str
     timestamp: datetime
+    # Legacy session messages never carry citations; kept for a uniform shape.
+    citations: list[Citation] | None = None
 
     class Config:
         from_attributes = True
@@ -213,6 +266,7 @@ class ConversationMessageCreate(BaseModel):
     role: ConversationMessageRole
     content: str
     sources: list[dict] | None = None
+    citations: list[Citation] | None = None
 
 
 class ConversationMessageResponse(BaseModel):
@@ -221,6 +275,7 @@ class ConversationMessageResponse(BaseModel):
     role: ConversationMessageRole
     content: str
     sources: list[dict] | None
+    citations: list[Citation] | None = None
     created_at: datetime
 
 
@@ -257,6 +312,18 @@ async def get_owned_conversation(
     if conversation.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Conversation access denied")
     return conversation
+
+
+def message_response(message: ConversationMessage) -> dict:
+    return {
+        "id": str(message.id),
+        "conversation_id": str(message.conversation_id),
+        "role": message.role,
+        "content": message.content,
+        "sources": message.sources,
+        "citations": message.citations,
+        "created_at": message.created_at,
+    }
 
 
 def conversation_title(content: str) -> str:
@@ -638,17 +705,7 @@ async def get_conversation(
         "title": conversation.title,
         "created_at": conversation.created_at,
         "updated_at": conversation.updated_at,
-        "messages": [
-            {
-                "id": str(message.id),
-                "conversation_id": str(message.conversation_id),
-                "role": message.role,
-                "content": message.content,
-                "sources": message.sources,
-                "created_at": message.created_at,
-            }
-            for message in messages_result.scalars().all()
-        ],
+        "messages": [message_response(message) for message in messages_result.scalars().all()],
     }
 
 
@@ -680,6 +737,7 @@ async def append_conversation_message(
         role=request.role,
         content=request.content,
         sources=request.sources,
+        citations=[c.model_dump() for c in request.citations] if request.citations is not None else None,
     )
     session.add(message)
     if conversation.title is None and request.role == ConversationMessageRole.USER:
@@ -687,14 +745,7 @@ async def append_conversation_message(
     conversation.updated_at = datetime.utcnow()
     await session.commit()
     await session.refresh(message)
-    return {
-        "id": str(message.id),
-        "conversation_id": str(message.conversation_id),
-        "role": message.role,
-        "content": message.content,
-        "sources": message.sources,
-        "created_at": message.created_at,
-    }
+    return message_response(message)
 
 
 @app.delete("/conversations/{conversation_id}")
@@ -821,39 +872,43 @@ async def upload_document(
     if not file.filename.endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are allowed")
     
-    # Save file
-    storage_dir = Path("backend/storage")
-    storage_dir.mkdir(parents=True, exist_ok=True)
-    
-    file_path = storage_dir / f"session_{session_id}_{file.filename}"
-    
-    with open(file_path, "wb") as buffer:
-        content = await file.read()
-        buffer.write(content)
-    
-    # Create document record
-    document = Document(
-        session_id=session_id,
-        filename=file.filename,
-        file_path=str(file_path),
-    )
+    # The original filename is display-only; the file is stored under a unique
+    # STORAGE_DIR/{session_id}/{document_id}_{uuid}.pdf path.
+    filename = safe_filename(file.filename)
+    content = await file.read()
+
+    document = Document(session_id=session_id, filename=filename)
     session.add(document)
-    await session.commit()
-    
-    # Ingest PDF (update FAISS/DB and summary)
+    await session.flush()
+    document_id = document.id
+    document.file_path = new_document_file_path(session_id, document_id)
+    file_path = absolute_storage_path(document.file_path)
     try:
-        await ingest_pdf(session_id, str(file_path), session, document.id)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(content)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        file_path.unlink(missing_ok=True)
+        raise
+
+    # Ingest PDF (chunks + embeddings, then summary)
+    try:
+        await ingest_pdf(session_id, str(file_path), session, document_id)
     except Exception as e:
-        # Cleanup file on error
-        if file_path.exists():
-            file_path.unlink()
-        import traceback
-        print(f"[!] Ingestion error: {str(e)}")
-        print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=f"Ingestion failed: {str(e)}")
+        await discard_failed_upload(session, document_id, file_path)
+        if isinstance(e, EmbeddingUnavailableError):
+            logger.warning("Upload failed for document %s: %s", document_id, e)
+            raise HTTPException(status_code=503, detail=str(e))
+        if isinstance(e, UnreadablePDFError):
+            raise HTTPException(status_code=400, detail=str(e))
+        # Never echo exception text: DB errors include SQL, document text and vectors.
+        logger.exception("Upload failed for document %s", document_id)
+        raise HTTPException(status_code=500, detail=UPLOAD_FAILED_MESSAGE)
     
     return {
-        "filename": file.filename,
+        "filename": filename,
+        "document_id": document_id,
         "status": "uploaded",
         "summary_updated": True,
     }
@@ -882,6 +937,39 @@ async def get_documents(
     return documents
 
 
+@app.get("/sessions/{session_id}/documents/{document_id}/file")
+async def get_document_file(
+    session_id: int,
+    document_id: int,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Stream a document's PDF. 404 unless the session belongs to the current user."""
+    result = await session.execute(
+        select(Document)
+        .join(DBSession, Document.session_id == DBSession.id)
+        .where(
+            (Document.id == document_id)
+            & (Document.session_id == session_id)
+            & (DBSession.user_id == current_user.id)
+        )
+    )
+    document = result.scalar_one_or_none()
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    path = resolve_document_path(document)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Document file not found")
+
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=document.filename,
+        content_disposition_type="inline",
+    )
+
+
 @app.post("/sessions/{session_id}/chat", response_model=ChatResponse)
 async def chat(
     session_id: int,
@@ -890,7 +978,7 @@ async def chat(
     session: AsyncSession = Depends(get_session),
 ):
     """Chat with documents in a session."""
-    print(f"[*] Chat request - Session: {session_id}, Query: {request.query}")
+    logger.info("Chat request for session %s", session_id)
     
     # Validate session exists and belongs to user
     query = select(DBSession).where(
@@ -909,21 +997,28 @@ async def chat(
                 request.conversation_id, current_user, session
             )
             conversation_uuid = conversation.id
-        print("[*] Calling chat_with_documents...")
-        response, conversation_id = await chat_with_documents(
+        response, conversation_id, citations = await chat_with_documents(
             session_id,
             request.query,
             session,
             current_user.id,
             conversation_uuid,
         )
-        print(f"[OK] Chat response generated: {response[:100]}...")
-        return {"response": response, "conversation_id": str(conversation_id)}
-    except Exception as e:
-        import traceback
-        print(f"[!] Chat error: {str(e)}")
-        print(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
+        return {
+            "response": response,
+            "conversation_id": str(conversation_id),
+            "citations": citations,
+        }
+    except HTTPException:
+        raise
+    except EmbeddingUnavailableError as e:
+        await session.rollback()
+        logger.warning("Chat failed for session %s: %s", session_id, e)
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception:
+        await session.rollback()
+        logger.exception("Chat failed for session %s", session_id)
+        raise HTTPException(status_code=500, detail=CHAT_FAILED_MESSAGE)
 
 
 @app.get("/sessions/{session_id}/messages", response_model=list[MessageResponse])

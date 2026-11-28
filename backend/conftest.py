@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import delete, event
 from sqlmodel import SQLModel
 
 TEST_DATABASE_PATH = Path(__file__).with_name(".pytest.sqlite3")
@@ -14,20 +14,33 @@ os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{TEST_DATABASE_PATH}"
 from database import async_session, engine
 import database
 import main
-from models import PasswordResetToken, RefreshToken, User
+from models import (
+    ChatMessage,
+    Chunk,
+    Conversation,
+    ConversationMessage,
+    Document,
+    PasswordResetToken,
+    RefreshToken,
+    Session as DBSession,
+    User,
+)
 from auth import get_password_hash
 from main import app, rate_limit
 
 
-AUTH_TABLES = [User.__table__, RefreshToken.__table__, PasswordResetToken.__table__]
+@event.listens_for(engine.sync_engine, "connect")
+def _register_sqlite_functions(dbapi_connection, _record):
+    # chunk.tsv is GENERATED from to_tsvector(); give SQLite a stand-in.
+    dbapi_connection.create_function(
+        "to_tsvector", 2, lambda _config, text: text, deterministic=True
+    )
 
 
 async def init_test_db() -> None:
-    """Create only SQLite-safe auth tables (JSONB/pgvector tables are Postgres-only)."""
+    """Create all tables in SQLite (pgvector/tsvector columns degrade to plain types)."""
     async with engine.begin() as conn:
-        await conn.run_sync(
-            lambda sync_conn: SQLModel.metadata.create_all(sync_conn, tables=AUTH_TABLES)
-        )
+        await conn.run_sync(SQLModel.metadata.create_all)
 
 
 async def close_test_db() -> None:
@@ -38,14 +51,52 @@ async def close_test_db() -> None:
 database.init_db = init_test_db
 main.init_db = init_test_db
 main.close_db = close_test_db
+# Unit tests run on SQLite.
+main.require_postgres = lambda *args, **kwargs: None
 
 
 async def _clear_database() -> None:
     async with async_session() as session:
-        await session.execute(delete(RefreshToken))
-        await session.execute(delete(PasswordResetToken))
-        await session.execute(delete(User))
+        for model in (
+            ConversationMessage,
+            Conversation,
+            Chunk,
+            Document,
+            ChatMessage,
+            DBSession,
+            RefreshToken,
+            PasswordResetToken,
+            User,
+        ):
+            await session.execute(delete(model))
         await session.commit()
+
+
+def fake_vector(text: str) -> list[float]:
+    """Deterministic, non-zero stand-in for a real embedding."""
+    import zlib
+
+    from embeddings import EMBEDDING_DIM
+
+    vector = [0.0] * EMBEDDING_DIM
+    vector[0] = 0.01
+    vector[zlib.crc32(text.encode()) % EMBEDDING_DIM] += 1.0
+    return vector
+
+
+@pytest.fixture(autouse=True)
+def fake_local_embeddings(request, monkeypatch):
+    """Unit and postgres tests never download or load the real model (slow tests do)."""
+    if request.node.get_closest_marker("slow"):
+        return
+    import embeddings
+
+    def blocked(*args, **kwargs):
+        raise AssertionError("tests must not load the real embedding model; mark them slow")
+
+    monkeypatch.setattr(embeddings, "_create_model", blocked)
+    monkeypatch.setattr(embeddings, "embed_texts", lambda texts: [fake_vector(t) for t in texts])
+    monkeypatch.setattr(embeddings, "embed_query", fake_vector)
 
 
 @pytest.fixture
