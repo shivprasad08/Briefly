@@ -21,7 +21,7 @@ const DropdownMenuContent = React.forwardRef<
       align={align}
       className={cn(
         "z-50 min-w-[10rem] overflow-hidden rounded-md border border-rule bg-surface p-1 text-ink shadow-overlay",
-        "data-[state=open]:animate-fade-in",
+        "data-[state=open]:animate-fade-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:duration-1",
         className,
       )}
       {...props}

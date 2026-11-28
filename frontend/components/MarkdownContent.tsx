@@ -74,9 +74,11 @@ interface MarkdownContentProps {
   /** Citations for this answer; [n] markers with a matching citation become buttons. */
   citations?: Citation[] | null;
   onCite?: (citation: Citation) => void;
+  /** Number of the citation currently highlighted in the document (pressed marker). */
+  activeN?: number | null;
 }
 
-export function MarkdownContent({ content, citations, onCite }: MarkdownContentProps) {
+export function MarkdownContent({ content, citations, onCite, activeN = null }: MarkdownContentProps) {
   const byNumber = useMemo(() => new Map((citations ?? []).map((c) => [c.n, c])), [citations]);
 
   const rehypePlugins = useMemo<Options["rehypePlugins"]>(
@@ -126,10 +128,10 @@ export function MarkdownContent({ content, citations, onCite }: MarkdownContentP
         const marker = (props as Record<string, unknown>)["data-citation"];
         const citation = marker != null ? byNumber.get(Number(marker)) : undefined;
         if (!citation) return <sup {...props}>{children}</sup>;
-        return <CitationMarker n={citation.n} citation={citation} onCite={onCite} />;
+        return <CitationMarker n={citation.n} citation={citation} onCite={onCite} active={citation.n === activeN} />;
       },
     }),
-    [byNumber, onCite],
+    [byNumber, onCite, activeN],
   );
 
   return (

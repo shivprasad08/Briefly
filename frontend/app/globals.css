@@ -201,7 +201,88 @@
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
+    animation-delay: 0s !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
     scroll-behavior: auto !important;
   }
 }
+
+/*
+ * PDF pages (workspace viewer). The rendered page is always light paper, so the
+ * evidence fill keeps its light value here in both themes.
+ */
+.pdf-page {
+  color-scheme: light;
+  --mark: rgba(247, 214, 46, 0.45);
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+}
+
+/* One highlight rect per line of the cited passage, between canvas and text layer. */
+.pdf-mark-line {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+}
+
+/*
+ * pdf.js text layer (transparent, selectable text over the canvas). Copied from
+ * pdfjs-dist/web/pdf_viewer.css (v6) so the viewer stylesheet and its image
+ * assets are not needed. Sizing comes from --total-scale-factor on .pdf-page.
+ */
+.textLayer {
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 2;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.textLayer .markedContent {
+  display: contents;
+}
+.textLayer span[role=img] {
+  user-select: none;
+  cursor: default;
+}
+.textLayer ::selection {
+  background: rgb(29 28 26 / 0.18);
+}
+.textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+}
+
