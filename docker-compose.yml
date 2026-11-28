@@ -3,6 +3,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg15
     container_name: briefly_db
+    restart: unless-stopped
     environment:
       POSTGRES_USER: assistant_user
       POSTGRES_PASSWORD: secure_password_123

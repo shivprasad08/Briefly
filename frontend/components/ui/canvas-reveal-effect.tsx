@@ -189,6 +189,7 @@ const ShaderMaterial = ({
       blendDst: THREE.OneFactor,
     });
     return materialObject;
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- getUniforms is recreated each render; rebuilding the shader material on every render is not intended
   }, [size.width, size.height, source]);
   return (
     <mesh ref={ref as any}>

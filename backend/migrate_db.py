@@ -183,6 +183,13 @@ async def run_migration(target_engine: Optional[AsyncEngine] = None) -> List[str
 
         # Conversation messages
         await m.ensure_column("messages", "citations", "JSON")
+        await m.ensure_column(
+            "conversations", "session_id", "INTEGER REFERENCES session(id) ON DELETE CASCADE"
+        )
+        await m.ensure_index(
+            "ix_conversations_session_id",
+            "CREATE INDEX ix_conversations_session_id ON conversations (session_id)",
+        )
         await m.ensure_index(
             "ix_messages_conversation_id",
             "CREATE INDEX ix_messages_conversation_id ON messages (conversation_id)",

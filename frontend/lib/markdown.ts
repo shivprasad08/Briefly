@@ -82,21 +82,3 @@ export function expandSectionContentTables(markdown: string): string {
 export function normalizeAssistantMarkdown(markdown: string): string {
   return expandSectionContentTables(splitJammedMarkdownTables(markdown));
 }
-
-export const DOCUMENT_ANSWER_FORMAT = `Format every answer in GitHub-flavored Markdown. Do not write paragraphs.
-
-Required layout:
-- Start with a short ## heading that names the answer
-- Use ### subheadings for each topic (Title, Authors, Methods, Results, …)
-- Under every heading, use bullet lists (- ) or numbered lists (1. )
-- Keep each bullet to one or two short lines
-
-Tables:
-- Use a table ONLY for compact numeric comparisons (model vs accuracy, dataset sizes)
-- Never summarize a whole paper as a two-column Section/Content table
-- Every table row MUST be on its own line, including a header and a separator:
-| Model | Accuracy |
-| --- | --- |
-| QMViT | 95.5% |
-
-If the documents do not contain the answer, say so in one sentence.`;

@@ -1,14 +1,25 @@
 import React, { useState } from 'react';
 import { MoreVertical, Plus } from 'lucide-react';
-import { Notebook } from '@/lib/store';
 import Link from 'next/link';
 
+/** What a dashboard card shows for one notebook (a backend session). */
+export interface NotebookCardData {
+  id: number;
+  title: string;
+  icon: string;
+  color: string;
+  /** ISO timestamp shown as the card date (last activity). */
+  date: Date;
+  sourceCount: number;
+  lastQuestion?: string | null;
+}
+
 interface NotebookCardProps {
-  notebook?: Notebook;
+  notebook?: NotebookCardData;
   isCreateCard?: boolean;
   onCreate?: () => void;
-  onDelete?: (id: string) => void;
-  onRename?: (id: string, newTitle: string) => void;
+  onDelete?: (id: number) => void;
+  onRename?: (id: number, newTitle: string) => void;
 }
 
 export function NotebookCard({ notebook, isCreateCard, onCreate, onDelete, onRename }: NotebookCardProps) {
@@ -52,7 +63,7 @@ export function NotebookCard({ notebook, isCreateCard, onCreate, onDelete, onRen
     setShowMenu(false);
   };
 
-  const formattedDate = new Date(notebook.createdAt).toLocaleDateString('en-US', {
+  const formattedDate = notebook.date.toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
     year: 'numeric'
@@ -134,8 +145,13 @@ export function NotebookCard({ notebook, isCreateCard, onCreate, onDelete, onRen
             {notebook.title}
           </h3>
           <p className="text-white/60 text-xs font-medium">
-            {formattedDate} &middot; {notebook.sources.length} sources
+            {formattedDate} &middot; {notebook.sourceCount} {notebook.sourceCount === 1 ? 'source' : 'sources'}
           </p>
+          {notebook.lastQuestion && (
+            <p className="text-white/50 text-xs mt-1 truncate" title={notebook.lastQuestion}>
+              {notebook.lastQuestion}
+            </p>
+          )}
         </div>
       )}
     </div>
