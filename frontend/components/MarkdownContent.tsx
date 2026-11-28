@@ -7,8 +7,8 @@ import { CitationMarker } from "@/components/CitationMarker";
 import type { Citation } from "@/lib/api";
 import { normalizeAssistantMarkdown } from "@/lib/markdown";
 
-const proseClass =
-  "prose prose-invert prose-sm max-w-none prose-headings:text-white/90 prose-headings:font-semibold prose-headings:mt-4 prose-headings:mb-2 prose-p:my-2 prose-p:leading-relaxed prose-li:my-0.5 prose-ul:my-2 prose-ol:my-2 prose-strong:text-white";
+/** Answers read like a document: Newsreader 16/26, ink on paper, reading width. */
+const answerClass = "max-w-reading font-serif text-md text-ink [&>*:first-child]:mt-0 [&>*:last-child]:mb-0";
 
 // Minimal hast shapes (avoids depending on @types/hast).
 interface HastText {
@@ -86,25 +86,42 @@ export function MarkdownContent({ content, citations, onCite }: MarkdownContentP
 
   const components = useMemo<Options["components"]>(
     () => ({
+      p: ({ children }) => <p className="my-3">{children}</p>,
+      h1: ({ children }) => <h2 className="mb-2 mt-6 font-serif text-lg font-medium text-ink">{children}</h2>,
+      h2: ({ children }) => <h2 className="mb-2 mt-6 font-serif text-lg font-medium text-ink">{children}</h2>,
+      h3: ({ children }) => <h3 className="mb-1 mt-5 font-serif text-md font-medium text-ink">{children}</h3>,
+      h4: ({ children }) => <h4 className="mb-1 mt-4 font-serif text-md font-medium text-ink-2">{children}</h4>,
+      ul: ({ children }) => <ul className="my-3 list-disc space-y-1.5 pl-5 marker:text-ink-3">{children}</ul>,
+      ol: ({ children }) => <ol className="my-3 list-decimal space-y-1.5 pl-5 marker:font-sans marker:text-sm marker:text-ink-3">{children}</ol>,
+      li: ({ children }) => <li className="pl-1">{children}</li>,
+      strong: ({ children }) => <strong className="font-medium text-ink">{children}</strong>,
+      em: ({ children }) => <em className="italic">{children}</em>,
+      a: ({ children, href }) => (
+        <a href={href} className="text-ink underline decoration-rule-control underline-offset-2 hover:decoration-ink">
+          {children}
+        </a>
+      ),
+      blockquote: ({ children }) => (
+        <blockquote className="my-3 border-l border-rule-strong pl-4 text-ink-2">{children}</blockquote>
+      ),
+      hr: () => <hr className="my-5 border-rule" />,
+      code: ({ children }) => (
+        <code className="rounded-sm bg-surface-2 px-1 py-0.5 font-mono text-[0.85em] text-ink">{children}</code>
+      ),
+      pre: ({ children }) => (
+        <pre className="my-3 overflow-x-auto rounded-md border border-rule bg-surface-2 p-3 font-mono text-sm leading-5 [&_code]:bg-transparent [&_code]:p-0">
+          {children}
+        </pre>
+      ),
+      // Hairline rules only: no zebra stripes, no colour.
       table: ({ children }) => (
-        <div className="my-3 overflow-x-auto rounded-lg border border-white/10">
-          <table className="w-full min-w-[20rem] border-collapse text-left text-xs">{children}</table>
+        <div className="my-4 overflow-x-auto">
+          <table className="w-full border-collapse text-left font-sans text-sm tabular-nums">{children}</table>
         </div>
       ),
-      thead: ({ children }) => <thead className="bg-white/10">{children}</thead>,
-      th: ({ children }) => (
-        <th className="border-b border-white/10 px-3 py-2 font-semibold text-white/90">{children}</th>
-      ),
-      td: ({ children }) => (
-        <td className="border-b border-white/5 px-3 py-2 align-top text-neutral-300">{children}</td>
-      ),
-      ul: ({ children }) => <ul className="my-2 list-disc space-y-1 pl-5 marker:text-blue-400">{children}</ul>,
-      ol: ({ children }) => <ol className="my-2 list-decimal space-y-1 pl-5 marker:text-blue-400">{children}</ol>,
-      li: ({ children }) => <li className="leading-relaxed text-neutral-200">{children}</li>,
-      p: ({ children }) => <p className="my-2 leading-relaxed text-neutral-200">{children}</p>,
-      h1: ({ children }) => <h2 className="text-base font-semibold text-white">{children}</h2>,
-      h2: ({ children }) => <h2 className="text-base font-semibold text-white">{children}</h2>,
-      h3: ({ children }) => <h3 className="text-sm font-semibold text-white/90">{children}</h3>,
+      thead: ({ children }) => <thead className="border-b border-rule-strong">{children}</thead>,
+      th: ({ children }) => <th className="px-3 py-2 font-medium text-ink first:pl-0">{children}</th>,
+      td: ({ children }) => <td className="border-b border-rule px-3 py-2 align-top text-ink-2 first:pl-0">{children}</td>,
       sup: ({ node: _node, children, ...props }) => {
         const marker = (props as Record<string, unknown>)["data-citation"];
         const citation = marker != null ? byNumber.get(Number(marker)) : undefined;
@@ -116,7 +133,7 @@ export function MarkdownContent({ content, citations, onCite }: MarkdownContentP
   );
 
   return (
-    <ReactMarkdown className={proseClass} remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins} components={components}>
+    <ReactMarkdown className={answerClass} remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins} components={components}>
       {normalizeAssistantMarkdown(content)}
     </ReactMarkdown>
   );

@@ -4,7 +4,12 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { NotebookCard, NotebookCardData } from '@/components/ui/notebook-card';
-import { Settings, User, X, LogOut } from 'lucide-react';
+import { LogOut, Settings, X } from 'lucide-react';
+import { ThemeToggle } from '@/components/theme-toggle';
+import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import {
   SessionResponse,
   createSession,
@@ -17,16 +22,10 @@ import {
 } from '@/lib/api';
 import { getUserEmail, useRequireAuth } from '@/lib/auth';
 
-const ICONS = ['🎨', '📝', '🧠', '💡', '📚', '🚀', '🔬', '📊'];
-const COLORS = ['#1a365d', '#064e3b', '#451a03', '#3b0764', '#4c0519', '#171717', '#312e81', '#1e3a8a'];
-
-/** Sessions have no icon/colour of their own; derive stable ones from the id. */
 function toCard(session: SessionResponse): NotebookCardData {
   return {
     id: session.id,
     title: session.name,
-    icon: ICONS[session.id % ICONS.length],
-    color: COLORS[session.id % COLORS.length],
     date: parseApiDate(session.updated_at),
     sourceCount: session.document_count,
     lastQuestion: session.last_question,
@@ -100,104 +99,60 @@ export default function NotebookGallery() {
   if (!authReady) return null;
 
   return (
-    <div className="min-h-screen bg-[#1a1a2e] text-white selection:bg-white/20">
-      {/* Top Navbar */}
-      <header className="flex items-center justify-between px-6 py-4 border-b border-white/10">
-        <div className="flex items-center gap-3">
-          <Link href="/" className="flex items-center gap-3 group">
-            <div className="w-8 h-8 bg-blue-600 rounded flex items-center justify-center text-xl font-bold shadow-[0_0_15px_rgba(37,99,235,0.5)] group-hover:shadow-[0_0_20px_rgba(37,99,235,0.7)] transition-shadow">
-              B
-            </div>
-            <h1 className="text-xl font-bold tracking-tight group-hover:text-blue-300 transition-colors">Briefly</h1>
-          </Link>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setIsSettingsOpen(true)}
-            className="p-2 hover:bg-white/10 rounded-full transition-colors text-neutral-300 hover:text-white"
-            title="Settings"
-          >
-            <Settings className="w-5 h-5" />
-          </button>
-          <button
-            onClick={handleLogout}
-            className="p-2 hover:bg-white/10 rounded-full transition-colors text-neutral-300 hover:text-red-400"
-            title="Sign out"
-          >
-            <LogOut className="w-5 h-5" />
-          </button>
-          <div className="w-8 h-8 bg-white/10 rounded-full flex items-center justify-center border border-white/20">
-            <User className="w-4 h-4 text-neutral-300" />
-          </div>
+    <div className="min-h-screen bg-paper text-ink">
+      <header className="flex h-14 items-center justify-between border-b border-rule px-6">
+        <Link href="/" className="rounded-sm font-serif text-lg font-medium tracking-tight outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-paper">
+          Briefly
+        </Link>
+        <div className="flex items-center gap-1">
+          <ThemeToggle />
+          <IconButton label="Settings" onClick={() => setIsSettingsOpen(true)}>
+            <Settings />
+          </IconButton>
+          <IconButton label="Sign out" onClick={handleLogout}>
+            <LogOut />
+          </IconButton>
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="max-w-7xl mx-auto px-6 py-12">
-        <h2 className="text-3xl font-bold mb-8 tracking-tight">Recent notebooks</h2>
+      <main className="mx-auto max-w-6xl px-6 py-10">
+        <h1 className="mb-6 font-serif text-xl font-medium">Notebooks</h1>
 
         {error && (
-          <div className="mb-6 flex items-start justify-between gap-4 bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-3">
-            <p className="text-red-300 text-sm">{error}</p>
-            <button onClick={() => setError(null)} className="p-1 hover:bg-white/10 rounded-md text-red-300" title="Dismiss">
-              <X className="w-4 h-4" />
-            </button>
+          <div role="alert" className="mb-6 flex items-start justify-between gap-4 rounded-md border border-danger/30 bg-danger/5 px-3 py-2">
+            <p className="text-sm text-danger">{error}</p>
+            <IconButton label="Dismiss" size="sm" onClick={() => setError(null)}>
+              <X />
+            </IconButton>
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <NotebookCard isCreateCard={true} onCreate={handleCreateNotebook} />
-          {sessions.map((session) => (
-            <NotebookCard key={session.id} notebook={toCard(session)} onDelete={handleDelete} onRename={handleRename} />
-          ))}
+          {isLoading
+            ? [0, 1, 2].map((i) => <Skeleton key={i} className="h-44 rounded-lg" />)
+            : sessions.map((session) => (
+                <NotebookCard key={session.id} notebook={toCard(session)} onDelete={handleDelete} onRename={handleRename} />
+              ))}
         </div>
-        {isLoading && <p className="text-sm text-neutral-400 mt-6">Loading notebooks…</p>}
       </main>
 
-      {/* Settings Modal */}
-      {isSettingsOpen && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-[#1f1f38] border border-white/10 rounded-xl w-full max-w-md p-6 shadow-2xl animate-in fade-in zoom-in-95 duration-200">
-            <div className="flex items-center justify-between mb-6">
-              <h3 className="text-xl font-bold">Settings</h3>
-              <button
-                onClick={() => setIsSettingsOpen(false)}
-                className="p-1 hover:bg-white/10 rounded-md transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-neutral-300 mb-1">Signed in as</label>
-                <p className="w-full bg-black/40 border border-white/10 rounded-lg px-4 py-2 text-white">
-                  {email || 'Unknown account'}
-                </p>
-                <p className="text-xs text-neutral-500 mt-2">
-                  Answers are generated by the Briefly server. No API keys are stored in your browser.
-                </p>
-              </div>
-            </div>
-
-            <div className="mt-8 flex justify-end gap-3">
-              <button
-                onClick={() => setIsSettingsOpen(false)}
-                className="px-4 py-2 rounded-lg text-sm font-medium hover:bg-white/5 transition-colors"
-              >
-                Close
-              </button>
-              <button
-                onClick={handleLogout}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium shadow-[0_0_10px_rgba(37,99,235,0.3)] transition-all"
-              >
-                Sign out
-              </button>
-            </div>
+      <Dialog open={isSettingsOpen} onOpenChange={setIsSettingsOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Settings</DialogTitle>
+            <DialogDescription>Answers come from the Briefly server. No API keys are stored in your browser.</DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-1">
+            <span className="text-sm font-medium text-ink">Signed in as</span>
+            <span className="text-base text-ink-2">{email || 'Unknown account'}</span>
           </div>
-        </div>
-      )}
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setIsSettingsOpen(false)}>Close</Button>
+            <Button onClick={handleLogout}>Sign out</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

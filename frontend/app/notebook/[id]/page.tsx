@@ -3,7 +3,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { MarkdownContent } from '@/components/MarkdownContent';
-import { ArrowLeft, Settings, User, Plus, FileText, Upload, Send, Paperclip, Globe, Sliders, Mic, File, Info, Trash2, CheckSquare, Search, X } from 'lucide-react';
+import { ArrowLeft, ArrowUp, FileText, Plus, Trash2, X } from 'lucide-react';
+import { ThemeToggle } from '@/components/theme-toggle';
+import { Button } from '@/components/ui/button';
+import { EmptyDropzone } from '@/components/ui/empty-dropzone';
+import { IconButton } from '@/components/ui/icon-button';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Textarea } from '@/components/ui/textarea';
+import { cn } from '@/lib/utils';
 import {
   ApiError,
   Citation,
@@ -114,9 +121,13 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isGenerating]);
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
+    uploadFiles(files);
+  };
+
+  const uploadFiles = async (files: File[]) => {
     if (!files.length) return;
 
     const items = files.map((file) => ({ file, key: nextKey() }));
@@ -192,31 +203,31 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
     console.log('cite', citation);
   }, []);
 
-  if (!authReady) return <div className="min-h-screen bg-[#1a1a2e]" />;
+  if (!authReady) return <div className="min-h-screen bg-paper" />;
 
   if (notFound) {
     return (
-      <div className="min-h-screen bg-[#1a1a2e] text-neutral-300 flex flex-col items-center justify-center text-center px-4">
-        <FileText className="w-12 h-12 text-neutral-600 mb-4" />
-        <h1 className="text-lg font-medium text-white mb-2">Notebook not found</h1>
-        <p className="text-sm text-neutral-400 mb-6">It may have been deleted, or it belongs to another account.</p>
-        <button
-          onClick={() => router.push('/dashboard')}
-          className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium transition-all"
-        >
-          Back to notebooks
-        </button>
+      <div className="flex min-h-screen flex-col items-center justify-center bg-paper px-4 text-center text-ink">
+        <h1 className="mb-1 font-serif text-xl font-medium">Notebook not found</h1>
+        <p className="mb-6 text-base text-ink-2">It may have been deleted, or it belongs to another account.</p>
+        <Button onClick={() => router.push('/dashboard')}>Back to notebooks</Button>
       </div>
     );
   }
 
   if (!session) {
     return (
-      <div className="min-h-screen bg-[#1a1a2e] flex items-center justify-center">
+      <div className="flex min-h-screen items-center justify-center bg-paper">
         {loadError ? (
-          <p className="text-sm text-red-300 bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-3">{loadError}</p>
+          <p role="alert" className="rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger">
+            {loadError}
+          </p>
         ) : (
-          <div className="w-8 h-8 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
+          <div className="flex w-72 flex-col gap-2" aria-label="Loading notebook">
+            <Skeleton className="h-4 w-2/3" />
+            <Skeleton className="h-4 w-full" />
+            <Skeleton className="h-4 w-5/6" />
+          </div>
         )}
       </div>
     );
@@ -226,225 +237,153 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
   const firstSourceName = documents[documents.length - 1]?.filename;
 
   return (
-    <div className="flex flex-col h-screen bg-[#1a1a2e] text-neutral-300 overflow-hidden font-sans">
-      {/* Top Navbar */}
-      <header className="flex-none h-14 border-b border-white/10 flex items-center justify-between px-4 bg-[#1a1a2e] z-10 shadow-sm">
-        <div className="flex items-center gap-3">
-          <button onClick={() => router.push('/dashboard')} className="p-1.5 hover:bg-white/10 rounded-md transition-colors mr-2">
-            <ArrowLeft className="w-5 h-5 text-neutral-400 hover:text-white" />
-          </button>
-          <div className="text-xl flex items-center justify-center">📓</div>
-          <h1 className="text-sm font-semibold tracking-tight text-white/90 truncate max-w-xs cursor-text hover:bg-white/5 px-2 py-1 rounded">
-            {session.name}
-          </h1>
+    <div className="flex h-screen flex-col overflow-hidden bg-paper text-ink">
+      {/* Top bar */}
+      <header className="flex h-12 flex-none items-center justify-between border-b border-rule px-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <IconButton label="Back to notebooks" onClick={() => router.push('/dashboard')}>
+            <ArrowLeft />
+          </IconButton>
+          <h1 className="truncate font-serif text-md font-medium">{session.name}</h1>
         </div>
-
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => router.push('/dashboard')}
-            className="hidden sm:flex items-center gap-2 text-xs font-semibold px-3 py-1.5 border border-white/20 rounded-full hover:bg-white/10 transition-colors text-white/90"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Create notebook
-          </button>
-          <button className="text-xs font-medium text-neutral-400 hover:text-white transition-colors">Analytics</button>
-          <button className="text-xs font-medium text-neutral-400 hover:text-white transition-colors">Share</button>
-          <button className="p-1.5 hover:bg-white/10 rounded-md transition-colors text-neutral-400">
-            <Settings className="w-4 h-4" />
-          </button>
-          <div className="w-7 h-7 bg-white/10 rounded-full flex items-center justify-center border border-white/20 ml-2">
-            <User className="w-3.5 h-3.5" />
-          </div>
-        </div>
+        <ThemeToggle />
       </header>
 
       {loadError && (
-        <div className="flex-none flex items-center justify-between gap-4 bg-red-500/10 border-b border-red-500/20 px-4 py-2">
-          <p className="text-red-300 text-xs">{loadError}</p>
-          <button onClick={() => setLoadError(null)} className="p-1 hover:bg-white/10 rounded-md text-red-300" title="Dismiss">
-            <X className="w-3.5 h-3.5" />
-          </button>
+        <div role="alert" className="flex flex-none items-center justify-between gap-4 border-b border-danger/30 bg-danger/5 px-4 py-1.5">
+          <p className="text-sm text-danger">{loadError}</p>
+          <IconButton label="Dismiss" size="sm" onClick={() => setLoadError(null)}>
+            <X />
+          </IconButton>
         </div>
       )}
 
-      {/* 3-Panel Workspace */}
-      <main className="flex-1 flex overflow-hidden">
-
-        {/* PANEL 1: SOURCES */}
-        <section className="w-72 sm:w-80 border-r border-white/10 flex flex-col bg-[#141424]">
-          <div className="p-4 border-b border-white/5">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="text-sm font-bold text-white/90 tracking-wide uppercase">Sources</h2>
-              <button className="p-1 hover:bg-white/10 rounded text-neutral-400">
-                <FileText className="w-4 h-4" />
-              </button>
-            </div>
-
-            <button
-              className="w-full flex items-center gap-2 justify-center py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-sm font-medium transition-colors text-white/80"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Plus className="w-4 h-4" /> Add sources
-            </button>
+      <main className="flex flex-1 overflow-hidden">
+        {/* Sources */}
+        <section aria-label="Sources" className="flex w-72 flex-none flex-col border-r border-rule bg-surface sm:w-80">
+          <div className="flex h-11 flex-none items-center justify-between border-b border-rule px-4">
+            <h2 className="text-sm font-medium text-ink-2">Sources</h2>
+            <Button variant="ghost" size="sm" onClick={() => fileInputRef.current?.click()}>
+              <Plus /> Add
+            </Button>
             <input
               ref={fileInputRef}
               type="file"
               id="file-upload"
-              className="hidden"
+              className="sr-only"
+              tabIndex={-1}
+              aria-hidden="true"
               accept=".pdf,application/pdf"
               multiple
               onChange={handleFileUpload}
             />
           </div>
 
-          <div className="p-4 flex-1 overflow-y-auto">
-            <div className="relative mb-4">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
-              <input
-                type="text"
-                placeholder="Search the web for new sources"
-                className="w-full bg-black/40 border border-white/10 rounded-lg pl-9 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-white/30 transition-colors"
-              />
-            </div>
-
-            <div className="flex items-center justify-between mb-3 px-1">
-              <div className="flex items-center gap-2 text-xs font-medium text-neutral-400">
-                <CheckSquare className="w-3.5 h-3.5 text-blue-500" /> Select all
-              </div>
-            </div>
-
-            <ul className="space-y-1">
-              {uploads.map((upload) => (
-                <li key={upload.key} className="flex items-start justify-between px-3 py-2 rounded-lg bg-white/5">
-                  <div className="flex items-start gap-3 overflow-hidden">
-                    {upload.status === 'uploading' ? (
-                      <div className="w-4 h-4 mt-1 border-2 border-blue-500 border-t-transparent rounded-full animate-spin flex-shrink-0" />
-                    ) : (
-                      <div className="w-6 h-6 bg-red-500/20 text-red-400 rounded flex items-center justify-center flex-shrink-0">
-                        <File className="w-3.5 h-3.5" />
+          <div className="flex-1 overflow-y-auto p-2">
+            {documents.length === 0 && uploads.length === 0 ? (
+              <EmptyDropzone onFiles={uploadFiles} className="m-2" />
+            ) : (
+              <ul className="flex flex-col gap-0.5">
+                {uploads.map((upload) => (
+                  <li key={upload.key} className="flex items-start justify-between gap-2 rounded-md px-2 py-2">
+                    <div className="flex min-w-0 items-start gap-2">
+                      <FileText className="mt-0.5 size-4 flex-none text-ink-3" strokeWidth={1.5} aria-hidden="true" />
+                      <div className="min-w-0">
+                        <span className="block truncate text-base text-ink">{upload.name}</span>
+                        <span className={cn('block text-xs', upload.status === 'failed' ? 'text-danger' : 'text-ink-2')}>
+                          {upload.status === 'uploading' ? 'Uploading and indexing…' : upload.error}
+                        </span>
                       </div>
+                    </div>
+                    {upload.status === 'failed' && (
+                      <IconButton
+                        label="Dismiss"
+                        size="sm"
+                        onClick={() => setUploads((current) => current.filter((u) => u.key !== upload.key))}
+                      >
+                        <X />
+                      </IconButton>
                     )}
-                    <div className="min-w-0">
-                      <span className="block text-sm font-medium text-white/80 truncate">{upload.name}</span>
-                      <span className={`block text-[11px] ${upload.status === 'failed' ? 'text-red-400' : 'text-neutral-500'}`}>
-                        {upload.status === 'uploading' ? 'Uploading and indexing…' : upload.error}
-                      </span>
+                  </li>
+                ))}
+                {documents.map((doc) => (
+                  <li key={doc.id} className="group flex items-center justify-between gap-2 rounded-md px-2 py-2 hover:bg-surface-2">
+                    <div className="flex min-w-0 items-start gap-2">
+                      <FileText className="mt-0.5 size-4 flex-none text-ink-3" strokeWidth={1.5} aria-hidden="true" />
+                      <div className="min-w-0">
+                        <span className="block truncate text-base text-ink">{doc.filename}</span>
+                        <span className="block text-xs tabular-nums text-ink-2">
+                          {doc.page_count != null ? `${doc.page_count} ${doc.page_count === 1 ? 'page' : 'pages'}` : 'Not indexed'}
+                          {readyIds.has(doc.id) && ' · Ready'}
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                  {upload.status === 'failed' && (
-                    <button
-                      onClick={() => setUploads((current) => current.filter((u) => u.key !== upload.key))}
-                      className="p-1 hover:bg-white/10 rounded text-neutral-400 hover:text-white"
-                      title="Dismiss"
+                    <IconButton
+                      label={`Remove ${doc.filename}`}
+                      variant="danger"
+                      size="sm"
+                      className="opacity-0 focus-visible:opacity-100 group-hover:opacity-100"
+                      onClick={() => handleDeleteSource(doc)}
                     >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </li>
-              ))}
-              {documents.map((doc) => (
-                <li key={doc.id} className="group flex items-center justify-between px-3 py-2 rounded-lg hover:bg-white/5 cursor-pointer transition-colors">
-                  <div className="flex items-center gap-3 overflow-hidden">
-                    <CheckSquare className="w-4 h-4 text-blue-500 flex-shrink-0" />
-                    <div className="w-6 h-6 bg-yellow-500/20 text-yellow-500 rounded flex items-center justify-center flex-shrink-0">
-                      <File className="w-3.5 h-3.5" />
-                    </div>
-                    <div className="min-w-0">
-                      <span className="block text-sm font-medium text-white/80 truncate">{doc.filename}</span>
-                      <span className="block text-[11px] text-neutral-500">
-                        {doc.page_count != null ? `${doc.page_count} ${doc.page_count === 1 ? 'page' : 'pages'}` : 'Not indexed'}
-                        {readyIds.has(doc.id) && <span className="text-emerald-400"> · Ready</span>}
-                      </span>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => handleDeleteSource(doc)}
-                    className="opacity-0 group-hover:opacity-100 p-1 hover:bg-white/10 rounded text-neutral-400 hover:text-red-400 transition-all"
-                    title="Remove source"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </li>
-              ))}
-              {documents.length === 0 && uploads.length === 0 && (
-                <p className="text-xs text-neutral-500 text-center py-6">No sources added yet.</p>
-              )}
-            </ul>
-          </div>
-
-          <div className="p-4 border-t border-white/5">
-            <button
-              className="w-full flex items-center justify-center gap-2 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-bold shadow-[0_0_10px_rgba(37,99,235,0.2)] transition-all"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Upload className="w-4 h-4" /> Upload PDF
-            </button>
+                      <Trash2 />
+                    </IconButton>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </section>
 
-        {/* PANEL 2: CHAT */}
-        <section className="flex-1 flex flex-col min-w-0 bg-[#1a1a2e] border-r border-white/10">
-          <div className="h-12 border-b border-white/5 flex items-center justify-between px-4 flex-none">
-            <h2 className="text-sm font-bold text-white/90">Chat</h2>
-            <div className="flex items-center gap-2">
-              <button className="p-1 hover:bg-white/10 rounded text-neutral-400"><Sliders className="w-4 h-4" /></button>
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-4 space-y-6">
+        {/* Chat */}
+        <section aria-label="Chat" className="flex min-w-0 flex-1 flex-col border-r border-rule">
+          <div className="flex-1 overflow-y-auto px-6 py-6">
             {messages.length === 0 && !isGenerating ? (
-              <div className="h-full flex flex-col items-center justify-center text-center px-4">
-                <div className="w-16 h-16 bg-blue-600/10 text-blue-500 rounded-full flex items-center justify-center mb-4">
-                  <Globe className="w-8 h-8" />
-                </div>
-                <h3 className="text-lg font-medium text-white mb-2">Start chatting to ask questions about your documents</h3>
-                <p className="text-sm text-neutral-400 max-w-sm">
-                  Upload documents in the Sources panel first, then ask questions here to get insights powered by AI.
+              <div className="mx-auto flex h-full max-w-reading flex-col items-center justify-center text-center">
+                <h3 className="mb-1 font-serif text-lg font-medium">Ask about your documents</h3>
+                <p className="text-base text-ink-2">
+                  {hasSources ? 'Answers cite the page they come from.' : 'Add a PDF in Sources first.'}
                 </p>
               </div>
             ) : (
-              messages.map((msg) => (
-                <div key={msg.key} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
-                  <div
-                    className={`max-w-[85%] rounded-2xl px-4 py-3 ${
-                      msg.role === 'user'
-                        ? 'bg-neutral-800 text-white rounded-br-sm'
-                        : msg.isError
-                          ? 'bg-red-500/10 border border-red-500/20 text-red-300 rounded-bl-sm'
-                          : 'bg-transparent border border-white/10 text-neutral-200 rounded-bl-sm'
-                    }`}
-                  >
-                    {msg.isError ? (
-                      <p className="text-sm">{msg.content}</p>
-                    ) : (
-                      <MarkdownContent
-                        content={msg.content}
-                        citations={msg.role === 'assistant' ? msg.citations : undefined}
-                        onCite={handleCite}
-                      />
-                    )}
+              <div className="mx-auto flex max-w-reading flex-col gap-6">
+                {messages.map((msg) =>
+                  msg.role === 'user' ? (
+                    <div key={msg.key} className="flex flex-col items-end">
+                      <div className="max-w-[85%] rounded-lg bg-surface-2 px-3 py-2 text-base text-ink">{msg.content}</div>
+                      <time className="mt-1 px-1 text-xs tabular-nums text-ink-3">
+                        {msg.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </time>
+                    </div>
+                  ) : (
+                    <div key={msg.key} className="flex flex-col items-start">
+                      {msg.isError ? (
+                        <p role="alert" className="rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger">
+                          {msg.content}
+                        </p>
+                      ) : (
+                        <MarkdownContent content={msg.content} citations={msg.citations} onCite={handleCite} />
+                      )}
+                      <time className="mt-1 text-xs tabular-nums text-ink-3">
+                        {msg.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </time>
+                    </div>
+                  ),
+                )}
+                {isGenerating && (
+                  <div className="flex flex-col gap-2" role="status" aria-label="Writing an answer">
+                    <Skeleton className="h-4 w-4/5" />
+                    <Skeleton className="h-4 w-3/5" />
                   </div>
-                  <span className="text-[10px] text-neutral-500 mt-1 px-1">
-                    {msg.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </div>
-              ))
-            )}
-            {isGenerating && (
-              <div className="flex items-start" aria-live="polite" aria-label="Generating answer">
-                <div className="max-w-[85%] rounded-2xl px-4 py-3 bg-transparent border border-white/10 text-neutral-400 rounded-bl-sm flex items-center gap-2">
-                  <div className="w-2 h-2 bg-blue-500 rounded-full animate-bounce"></div>
-                  <div className="w-2 h-2 bg-blue-500 rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></div>
-                  <div className="w-2 h-2 bg-blue-500 rounded-full animate-bounce" style={{ animationDelay: '0.4s' }}></div>
-                </div>
+                )}
               </div>
             )}
             <div ref={chatEndRef} />
           </div>
 
-          <div className="p-4 bg-[#1a1a2e] flex-none">
-            <div className="relative bg-[#23233b] border border-white/10 rounded-2xl overflow-hidden focus-within:border-white/30 focus-within:ring-1 focus-within:ring-white/30 transition-all">
-              <textarea
+          <div className="flex-none border-t border-rule px-6 py-3">
+            <div className="mx-auto flex max-w-reading items-end gap-2">
+              <Textarea
+                aria-label="Ask a question"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -454,73 +393,49 @@ export default function NotebookDetail({ params }: { params: { id: string } }) {
                   }
                 }}
                 disabled={!hasSources}
-                placeholder={hasSources ? "Ask a question or create something" : "Upload a PDF to start chatting..."}
-                className="w-full bg-transparent border-none px-4 py-4 text-sm text-white resize-none outline-none min-h-[56px] max-h-32"
+                placeholder={hasSources ? 'Ask a question' : 'Add a PDF to start asking'}
                 rows={1}
+                maxRows={6}
               />
-              <div className="flex items-center justify-between px-3 pb-3">
-                <div className="flex items-center gap-1">
-                  <button className="p-2 hover:bg-white/10 rounded-full text-neutral-400 transition-colors"><Paperclip className="w-4 h-4" /></button>
-                  <button className="p-2 hover:bg-white/10 rounded-full text-neutral-400 transition-colors"><Globe className="w-4 h-4" /></button>
-                  <button className="p-2 hover:bg-white/10 rounded-full text-neutral-400 transition-colors"><Mic className="w-4 h-4" /></button>
-                </div>
-                <button
-                  onClick={handleSendMessage}
-                  disabled={!chatInput.trim() || !hasSources || isGenerating}
-                  className={`p-2 rounded-full flex items-center justify-center transition-all ${chatInput.trim() && hasSources && !isGenerating ? 'bg-blue-600 text-white hover:bg-blue-500' : 'bg-white/5 text-neutral-500'}`}
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </div>
+              <IconButton
+                label="Send"
+                kbd={['Enter']}
+                variant="secondary"
+                onClick={handleSendMessage}
+                disabled={!chatInput.trim() || !hasSources || isGenerating}
+              >
+                <ArrowUp />
+              </IconButton>
             </div>
-            <div className="mt-2 text-center">
-              <span className="text-[10px] font-medium text-neutral-500 bg-white/5 px-2 py-0.5 rounded-full">
-                {documents.length} active {documents.length === 1 ? 'source' : 'sources'}
-              </span>
-            </div>
+            <p className="mx-auto mt-1.5 max-w-reading text-xs tabular-nums text-ink-3">
+              {documents.length} {documents.length === 1 ? 'source' : 'sources'}
+            </p>
           </div>
         </section>
 
-        {/* PANEL 3: STUDIO / SUMMARY */}
-        <section className="w-80 sm:w-96 flex flex-col bg-[#141424]">
-          <div className="h-12 border-b border-white/5 flex items-center px-4 flex-none">
-            <div className="text-xs font-semibold text-neutral-400 flex items-center gap-2">
-              <span className="hover:text-white cursor-pointer transition-colors">Studio</span>
-              <span>›</span>
-              <span className="text-white/80">Note</span>
-            </div>
+        {/* Summary */}
+        <section aria-label="Summary" className="hidden w-80 flex-none flex-col bg-surface lg:flex xl:w-96">
+          <div className="flex h-11 flex-none items-center border-b border-rule px-4">
+            <h2 className="text-sm font-medium text-ink-2">Summary</h2>
           </div>
-
-          <div className="flex-1 overflow-y-auto p-6">
+          <div className="flex-1 overflow-y-auto p-5">
             {isUploading && !session.current_summary ? (
-              <div className="flex flex-col items-center justify-center h-full text-neutral-400 space-y-4">
-                <div className="w-8 h-8 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
-                <p className="text-sm">Generating summary...</p>
+              <div className="flex flex-col gap-2" role="status" aria-label="Writing the summary">
+                <Skeleton className="h-5 w-2/3" />
+                <Skeleton className="h-4 w-full" />
+                <Skeleton className="h-4 w-5/6" />
               </div>
             ) : session.current_summary ? (
-              <div className="prose prose-invert prose-sm md:prose-base prose-headings:text-white/90 prose-p:text-neutral-300 prose-li:text-neutral-300 max-w-none">
-                <h1 className="text-2xl font-bold mb-6 pb-2 border-b border-white/10">{firstSourceName || session.name}</h1>
+              <article>
+                <h3 className="mb-3 font-serif text-lg font-medium">{firstSourceName || session.name}</h3>
                 <MarkdownContent content={session.current_summary} />
-                {isUploading && <p className="text-xs text-neutral-500">Updating summary…</p>}
-              </div>
+                {isUploading && <p className="mt-3 text-xs text-ink-3">Updating summary…</p>}
+              </article>
             ) : (
-              <div className="h-full flex flex-col items-center justify-center text-center">
-                <FileText className="w-12 h-12 text-neutral-600 mb-4" />
-                <p className="text-sm text-neutral-400 max-w-[200px]">No summary yet. Upload documents to generate one.</p>
-              </div>
+              <p className="text-base text-ink-2">The summary appears after the first upload.</p>
             )}
           </div>
-
-          <div className="p-4 border-t border-white/5 bg-[#1a1a2e] flex-none flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-xs text-neutral-500 hover:text-neutral-300 cursor-pointer transition-colors">
-              <Info className="w-3.5 h-3.5" /> Saved responses are view only
-            </div>
-            <button className="text-xs font-semibold text-blue-400 hover:text-blue-300 transition-colors">
-              Convert to source
-            </button>
-          </div>
         </section>
-
       </main>
     </div>
   );
