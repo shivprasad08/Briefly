@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import shutil
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
-from sqlalchemy import delete, update
+from sqlalchemy import delete, func, update
 from models import (
     User,
     Session as DBSession,
@@ -28,6 +29,7 @@ from models import (
 )
 from database import init_db, get_session, close_db, require_postgres
 from embeddings import EmbeddingUnavailableError
+import service
 from service import UnreadablePDFError
 from service import (
     absolute_storage_path,
@@ -94,9 +96,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Context-Aware Meeting Assistant",
-    description="RAG-based document management and chat system",
-    version="1.0.0",
+    title="Briefly",
+    description=(
+        "Briefly is a RAG document assistant: upload PDFs to a notebook, ask questions, "
+        "and get answers with [n] citations that point to the source page."
+    ),
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -204,9 +209,10 @@ class SessionResponse(BaseModel):
     name: str
     current_summary: str | None
     created_at: datetime
-
-    class Config:
-        from_attributes = True
+    # Latest activity: creation, an upload, or a chat message.
+    updated_at: datetime
+    document_count: int = 0
+    last_question: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -227,6 +233,14 @@ class ChatResponse(BaseModel):
     response: str
     conversation_id: str
     citations: list[Citation] = []
+
+
+class UploadResponse(BaseModel):
+    document_id: int
+    filename: str
+    page_count: int | None
+    status: str
+    summary_updated: bool
 
 
 class DocumentResponse(BaseModel):
@@ -324,6 +338,71 @@ def message_response(message: ConversationMessage) -> dict:
         "citations": message.citations,
         "created_at": message.created_at,
     }
+
+
+async def session_responses(db: AsyncSession, sessions: list[DBSession]) -> list[SessionResponse]:
+    """Attach document counts, the latest question and last activity to sessions."""
+    ids = [s.id for s in sessions]
+    if not ids:
+        return []
+    doc_stats = {
+        sid: (count, latest)
+        for sid, count, latest in (
+            await db.execute(
+                select(Document.session_id, func.count(Document.id), func.max(Document.upload_timestamp))
+                .where(Document.session_id.in_(ids))
+                .group_by(Document.session_id)
+            )
+        ).all()
+    }
+    chat_activity = dict(
+        (
+            await db.execute(
+                select(Conversation.session_id, func.max(Conversation.updated_at))
+                .where(Conversation.session_id.in_(ids))
+                .group_by(Conversation.session_id)
+            )
+        ).all()
+    )
+    last_questions: dict[int, str] = {}
+    rows = await db.execute(
+        select(Conversation.session_id, ConversationMessage.content)
+        .join(ConversationMessage, ConversationMessage.conversation_id == Conversation.id)
+        .where(
+            Conversation.session_id.in_(ids)
+            & (ConversationMessage.role == ConversationMessageRole.USER)
+        )
+        .order_by(ConversationMessage.created_at.desc())
+    )
+    for sid, content in rows.all():
+        last_questions.setdefault(sid, content)
+
+    responses = []
+    for s in sessions:
+        count, latest_upload = doc_stats.get(s.id, (0, None))
+        activity = [t for t in (s.created_at, latest_upload, chat_activity.get(s.id)) if t is not None]
+        responses.append(
+            SessionResponse(
+                id=s.id,
+                name=s.name,
+                current_summary=s.current_summary,
+                created_at=s.created_at,
+                updated_at=max(activity),
+                document_count=count,
+                last_question=last_questions.get(s.id),
+            )
+        )
+    return responses
+
+
+async def get_owned_session(db: AsyncSession, session_id: int, user: User) -> DBSession:
+    result = await db.execute(
+        select(DBSession).where((DBSession.id == session_id) & (DBSession.user_id == user.id))
+    )
+    db_session = result.scalar_one_or_none()
+    if db_session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return db_session
 
 
 def conversation_title(content: str) -> str:
@@ -771,7 +850,7 @@ async def create_session(
     session.add(db_session)
     await session.commit()
     await session.refresh(db_session)
-    return db_session
+    return (await session_responses(session, [db_session]))[0]
 
 
 @app.get("/sessions", response_model=list[SessionResponse])
@@ -780,10 +859,10 @@ async def list_sessions(
     session: AsyncSession = Depends(get_session)
 ):
     """Get all sessions for current user."""
-    query = select(DBSession).where(DBSession.user_id == current_user.id).order_by(DBSession.created_at.desc())
+    query = select(DBSession).where(DBSession.user_id == current_user.id)
     result = await session.execute(query)
-    sessions = result.scalars().all()
-    return sessions
+    responses = await session_responses(session, list(result.scalars().all()))
+    return sorted(responses, key=lambda r: r.updated_at, reverse=True)
 
 
 @app.get("/sessions/{session_id}", response_model=SessionResponse)
@@ -793,16 +872,8 @@ async def get_session_detail(
     session: AsyncSession = Depends(get_session),
 ):
     """Get a specific session."""
-    query = select(DBSession).where(
-        (DBSession.id == session_id) & (DBSession.user_id == current_user.id)
-    )
-    result = await session.execute(query)
-    db_session = result.scalar_one_or_none()
-    
-    if not db_session:
-        raise HTTPException(status_code=404, detail="Session not found")
-    
-    return db_session
+    db_session = await get_owned_session(session, session_id, current_user)
+    return (await session_responses(session, [db_session]))[0]
 
 
 @app.patch("/sessions/{session_id}", response_model=SessionResponse)
@@ -825,7 +896,7 @@ async def update_session(
     db_session.name = request.name
     await session.commit()
     await session.refresh(db_session)
-    return db_session
+    return (await session_responses(session, [db_session]))[0]
 
 
 @app.delete("/sessions/{session_id}")
@@ -846,11 +917,31 @@ async def delete_session(
     
     await session.delete(db_session)
     await session.commit()
+    # Uploaded PDFs live in STORAGE_DIR/{session_id}/.
+    shutil.rmtree(service.STORAGE_DIR / str(session_id), ignore_errors=True)
     return {"status": "deleted"}
 
 
+@app.get("/sessions/{session_id}/conversations", response_model=list[ConversationResponse])
+async def list_session_conversations(
+    session_id: int,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Chats that belong to this notebook, most recent first."""
+    await get_owned_session(session, session_id, current_user)
+    result = await session.execute(
+        select(Conversation)
+        .where(
+            (Conversation.session_id == session_id)
+            & (Conversation.user_id == current_user.id)
+        )
+        .order_by(Conversation.updated_at.desc())
+    )
+    return [conversation_response(c) for c in result.scalars().all()]
 
-@app.post("/sessions/{session_id}/upload")
+
+@app.post("/sessions/{session_id}/upload", response_model=UploadResponse)
 async def upload_document(
     session_id: int,
     file: UploadFile = File(...),
@@ -906,12 +997,14 @@ async def upload_document(
         logger.exception("Upload failed for document %s", document_id)
         raise HTTPException(status_code=500, detail=UPLOAD_FAILED_MESSAGE)
     
-    return {
-        "filename": filename,
-        "document_id": document_id,
-        "status": "uploaded",
-        "summary_updated": True,
-    }
+    stored = await session.get(Document, document_id)
+    return UploadResponse(
+        document_id=document_id,
+        filename=filename,
+        page_count=stored.page_count if stored else None,
+        status="uploaded",
+        summary_updated=True,
+    )
 
 
 @app.get("/sessions/{session_id}/documents", response_model=list[DocumentResponse])
@@ -937,7 +1030,44 @@ async def get_documents(
     return documents
 
 
-@app.get("/sessions/{session_id}/documents/{document_id}/file")
+@app.delete("/sessions/{session_id}/documents/{document_id}")
+async def delete_document(
+    session_id: int,
+    document_id: int,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Remove a source: its chunks, its row and its stored PDF."""
+    await get_owned_session(session, session_id, current_user)
+    document = (
+        await session.execute(
+            select(Document).where(
+                (Document.id == document_id) & (Document.session_id == session_id)
+            )
+        )
+    ).scalar_one_or_none()
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    path = resolve_document_path(document)
+    await session.execute(delete(Chunk).where(Chunk.document_id == document_id))
+    await session.delete(document)
+    await session.commit()
+    if path is not None and path.is_relative_to(service.STORAGE_DIR):
+        path.unlink(missing_ok=True)
+    return {"status": "deleted"}
+
+
+@app.get(
+    "/sessions/{session_id}/documents/{document_id}/file",
+    response_class=FileResponse,
+    responses={
+        200: {
+            "description": "The stored PDF (served inline).",
+            "content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}},
+        },
+        404: {"description": "No such document in one of your sessions."},
+    },
+)
 async def get_document_file(
     session_id: int,
     document_id: int,
@@ -996,6 +1126,8 @@ async def chat(
             conversation = await get_owned_conversation(
                 request.conversation_id, current_user, session
             )
+            if conversation.session_id not in (None, session_id):
+                raise HTTPException(status_code=404, detail="Conversation not found")
             conversation_uuid = conversation.id
         response, conversation_id, citations = await chat_with_documents(
             session_id,

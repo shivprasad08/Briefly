@@ -4,10 +4,10 @@ import React, { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import { API_BASE_URL } from "@/lib/api";
+import { saveAuth } from "@/lib/auth";
 
 const MotionDiv = motion.div as any;
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 type AuthMode = "login" | "signup" | "forgot" | "reset";
 
@@ -70,7 +70,7 @@ export default function AuthForm() {
         : mode === "reset"
           ? { token: resetToken, new_password: password }
           : { email, password };
-      const res = await fetch(`${API_BASE}${endpoint}`, {
+      const res = await fetch(`${API_BASE_URL}${endpoint}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -107,13 +107,7 @@ export default function AuthForm() {
       }
 
       // Store tokens
-      if (data.access_token) {
-        localStorage.setItem("access_token", data.access_token);
-        localStorage.setItem("isLoggedIn", "true");
-        if (data.refresh_token) localStorage.setItem("refresh_token", data.refresh_token);
-        if (data.user_id) localStorage.setItem("user_id", data.user_id);
-        if (data.email) localStorage.setItem("user_email", data.email);
-      }
+      if (data.access_token) saveAuth(data);
 
       setSuccess(true);
       setTimeout(() => router.push("/dashboard"), 800);

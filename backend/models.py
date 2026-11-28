@@ -82,6 +82,10 @@ class Session(SQLModel, table=True):
         back_populates="session",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"}
     )
+    conversations: List["Conversation"] = Relationship(
+        back_populates="session",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"}
+    )
 
 
 class Document(SQLModel, table=True):
@@ -158,6 +162,13 @@ class Conversation(SQLModel, table=True):
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     user_id: int = Field(foreign_key="user.id", index=True)
+    # The notebook (session) this chat belongs to. NULL for older, unlinked chats.
+    session_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            ForeignKey("session.id", ondelete="CASCADE"), nullable=True, index=True
+        ),
+    )
     title: Optional[str] = Field(default=None)
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(
@@ -166,6 +177,7 @@ class Conversation(SQLModel, table=True):
     )
 
     user: Optional[User] = Relationship(back_populates="conversations")
+    session: Optional[Session] = Relationship(back_populates="conversations")
     messages: List["ConversationMessage"] = Relationship(
         back_populates="conversation",
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
