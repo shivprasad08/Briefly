@@ -30,7 +30,7 @@ import {
   logout,
   renameSession,
 } from "@/lib/api";
-import { getUserEmail, useRequireAuth } from "@/lib/auth";
+import { HOME_PATH, getUserEmail, useRequireAuth } from "@/lib/auth";
 import { isTypingTarget, useDelayedFlag } from "@/lib/hooks";
 import { UNTITLED_NOTEBOOK, isPdf, matchesQuery, notebookNameFromFile } from "@/lib/library";
 import { stashUploads } from "@/lib/pending-uploads";
@@ -177,7 +177,7 @@ export default function Library() {
 
   const signOut = async () => {
     await logout();
-    router.replace("/");
+    router.replace(HOME_PATH);
   };
 
   if (!authReady) return <div className="min-h-dvh bg-paper" />;

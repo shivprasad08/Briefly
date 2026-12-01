@@ -286,3 +286,20 @@
   user-select: none;
 }
 
+
+/*
+ * Landing page scroll reveal (components/landing/page-effects.tsx): opacity and an
+ * 8px rise, once. Content is hidden only when that script will reveal it (.js is
+ * set before paint in app/layout.tsx) and motion is allowed.
+ */
+@media (prefers-reduced-motion: no-preference) {
+  .js [data-reveal] {
+    transition:
+      opacity var(--dur-3) var(--ease),
+      transform var(--dur-3) var(--ease);
+  }
+  .js [data-reveal]:not([data-revealed]) {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}

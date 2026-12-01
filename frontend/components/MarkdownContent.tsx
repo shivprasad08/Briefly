@@ -5,10 +5,9 @@ import ReactMarkdown, { type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { CitationMarker } from "@/components/CitationMarker";
 import type { Citation } from "@/lib/api";
+import { answerParagraphClass, answerProseClass } from "@/lib/answer-style";
 import { normalizeAssistantMarkdown } from "@/lib/markdown";
 
-/** Answers read like a document: Newsreader 16/26, ink on paper, reading width. */
-const answerClass = "max-w-reading font-serif text-md text-ink [&>*:first-child]:mt-0 [&>*:last-child]:mb-0";
 
 // Minimal hast shapes (avoids depending on @types/hast).
 interface HastText {
@@ -88,7 +87,7 @@ export function MarkdownContent({ content, citations, onCite, activeN = null }: 
 
   const components = useMemo<Options["components"]>(
     () => ({
-      p: ({ children }) => <p className="my-3">{children}</p>,
+      p: ({ children }) => <p className={answerParagraphClass}>{children}</p>,
       h1: ({ children }) => <h2 className="mb-2 mt-6 font-serif text-lg font-medium text-ink">{children}</h2>,
       h2: ({ children }) => <h2 className="mb-2 mt-6 font-serif text-lg font-medium text-ink">{children}</h2>,
       h3: ({ children }) => <h3 className="mb-1 mt-5 font-serif text-md font-medium text-ink">{children}</h3>,
@@ -97,7 +96,7 @@ export function MarkdownContent({ content, citations, onCite, activeN = null }: 
       ol: ({ children }) => <ol className="my-3 list-decimal space-y-1.5 pl-5 marker:font-sans marker:text-sm marker:text-ink-3">{children}</ol>,
       li: ({ children }) => <li className="pl-1">{children}</li>,
       strong: ({ children }) => <strong className="font-medium text-ink">{children}</strong>,
-      em: ({ children }) => <em className="italic">{children}</em>,
+      em: ({ children }) => <em className="font-serif-italic italic">{children}</em>,
       a: ({ children, href }) => (
         <a href={href} className="text-ink underline decoration-rule-control underline-offset-2 hover:decoration-ink">
           {children}
@@ -135,7 +134,7 @@ export function MarkdownContent({ content, citations, onCite, activeN = null }: 
   );
 
   return (
-    <ReactMarkdown className={answerClass} remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins} components={components}>
+    <ReactMarkdown className={answerProseClass} remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins} components={components}>
       {normalizeAssistantMarkdown(content)}
     </ReactMarkdown>
   );

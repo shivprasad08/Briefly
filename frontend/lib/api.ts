@@ -7,7 +7,7 @@
  * - Failures throw ApiError whose message is the backend's `detail` (already safe
  *   and readable), so callers can show it directly.
  */
-import { LOGIN_PATH, clearAuth, getAccessToken, getRefreshToken, saveAuth } from "./auth";
+import { LOGIN_PATH, clearAuth, isPublicPath, getAccessToken, getRefreshToken, saveAuth } from "./auth";
 
 export const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
@@ -196,7 +196,7 @@ async function refreshTokens(): Promise<boolean> {
 
 function sendToLogin(): void {
   clearAuth();
-  if (typeof window !== "undefined" && window.location.pathname !== LOGIN_PATH) {
+  if (typeof window !== "undefined" && !isPublicPath(window.location.pathname)) {
     window.location.assign(LOGIN_PATH);
   }
 }
