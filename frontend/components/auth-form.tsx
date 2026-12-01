@@ -3,14 +3,17 @@
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import { API_BASE_URL } from "@/lib/api";
-import { saveAuth } from "@/lib/auth";
+import { LOGIN_PATH, SIGN_UP_PATH, saveAuth } from "@/lib/auth";
+import { serverWake } from "@/lib/server-wake";
+import { SIGN_IN_TITLE, SIGN_UP_TITLE } from "@/lib/site";
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { PasswordInput } from "@/components/ui/password-input";
+import { ServerWakeNote } from "@/components/server-wake-note";
 import { cn, focusRing } from "@/lib/utils";
 
-type AuthMode = "login" | "signup" | "forgot" | "reset";
+export type AuthMode = "login" | "signup" | "forgot" | "reset";
 
 interface AuthError {
   field?: string;
@@ -19,9 +22,14 @@ interface AuthError {
   tone?: "info";
 }
 
-export default function AuthForm() {
+/**
+ * Sign in, create an account, and reset a password. /sign-in starts in "login",
+ * /sign-up in "signup". Switching between those two updates the address without
+ * remounting, so what was typed stays; forgot/reset live on /sign-in.
+ */
+export default function AuthForm({ initialMode = "login" }: { initialMode?: AuthMode }) {
   const router = useRouter();
-  const [mode, setMode] = useState<AuthMode>("login");
+  const [mode, setMode] = useState<AuthMode>(initialMode);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -31,6 +39,11 @@ export default function AuthForm() {
   const [resetToken, setResetToken] = useState("");
 
   const switchMode = (next: AuthMode) => {
+    const path = next === "signup" ? SIGN_UP_PATH : LOGIN_PATH;
+    if (window.location.pathname !== path) {
+      window.history.replaceState(null, "", path);
+      document.title = next === "signup" ? SIGN_UP_TITLE : SIGN_IN_TITLE;
+    }
     setMode(next);
     setError(null);
     setPassword("");
@@ -38,6 +51,10 @@ export default function AuthForm() {
   };
 
   const requestReset = () => {
+    if (window.location.pathname !== LOGIN_PATH) {
+      window.history.replaceState(null, "", LOGIN_PATH);
+      document.title = SIGN_IN_TITLE;
+    }
     setMode("forgot");
     setError(null);
     setPassword("");
@@ -73,11 +90,13 @@ export default function AuthForm() {
         : mode === "reset"
           ? { token: resetToken, new_password: password }
           : { email, password };
-      const res = await fetch(`${API_BASE_URL}${endpoint}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      const res = await serverWake.track(
+        fetch(`${API_BASE_URL}${endpoint}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
 
       const data = await res.json();
 
@@ -233,6 +252,7 @@ export default function AuthForm() {
         <Button type="submit" disabled={loading} className="mt-2 w-full">
           {submitLabel}
         </Button>
+        <ServerWakeNote />
       </form>
 
       <p className="mt-6 text-base text-ink-2">

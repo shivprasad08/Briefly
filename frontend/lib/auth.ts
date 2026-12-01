@@ -5,9 +5,11 @@ import { useRouter } from "next/navigation";
 
 /**
  * Auth tokens live in localStorage under the keys the login form has always used.
- * The login form is on "/" (app/page.tsx -> components/auth-form.tsx).
+ * The form is on /sign-in and /sign-up (components/auth-form.tsx); "/" is the
+ * public landing page, where signed-out visitors and sign-out land.
  */
-export const LOGIN_PATH = "/";
+import { LOGIN_PATH } from "./auth-paths";
+export { HOME_PATH, LOGIN_PATH, SIGN_UP_PATH, isPublicPath } from "./auth-paths";
 
 const KEYS = {
   access: "access_token",

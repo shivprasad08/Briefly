@@ -7,8 +7,9 @@ import time
 import unicodedata
 import uuid
 from datetime import datetime, timedelta
+from io import BytesIO
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Union
 from uuid import UUID
 
 from langchain_groq import ChatGroq
@@ -20,6 +21,7 @@ from sqlmodel import select
 
 import embeddings
 from citations import build_citations, format_sources
+from file_storage import STORAGE_PATH_RE, LocalStorage, get_storage
 from config import (
     ANSWER_MAX_TOKENS,
     BACKEND_DIR,
@@ -31,6 +33,7 @@ from config import (
     GROQ_MODEL,
     GROQ_REASONING_EFFORT,
     LLM_RETRY_MAX_WAIT,
+    LLM_TRANSIENT_BACKOFF,
     STORAGE_DIR,
     SUMMARY_INPUT_CHARS,
     SUMMARY_MAX_TOKENS,
@@ -143,13 +146,32 @@ def _token_usage(response: Any) -> dict:
     return usage
 
 
+def is_transient_llm_error(exc: BaseException) -> bool:
+    """A connection problem or a 5xx from Groq: worth one quick retry. (429 is handled separately.)"""
+    import httpx
+
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status_code, int):
+        return status_code >= 500
+    # groq.APIConnectionError / APITimeoutError carry no status code.
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    return bool(names & {"APIConnectionError", "APITimeoutError"}) or isinstance(
+        exc, (httpx.TransportError, ConnectionError, TimeoutError)
+    )
+
+
 async def call_llm(prompt: str, *, purpose: str, max_tokens: int) -> str:
     """One LLM call, off the event loop, with token logging.
 
-    A 429 is retried once if Groq asks to wait LLM_RETRY_MAX_WAIT seconds or less;
-    otherwise (or if the retry is limited too) LLMBusyError carries the wait.
+    - 429: retried once if Groq asks to wait LLM_RETRY_MAX_WAIT seconds or less;
+      otherwise (or if the retry is limited too) LLMBusyError carries the wait.
+    - Connection errors and 5xx: retried once after LLM_TRANSIENT_BACKOFF seconds.
     """
-    for attempt in (1, 2):
+    rate_limit_retried = False
+    transient_retried = False
+    while True:
         started = time.perf_counter()
         try:
             llm = get_llm(max_tokens=max_tokens)
@@ -157,11 +179,22 @@ async def call_llm(prompt: str, *, purpose: str, max_tokens: int) -> str:
         except Exception as exc:
             wait = rate_limit_wait(exc)
             if wait is None:
+                if not transient_retried and is_transient_llm_error(exc):
+                    transient_retried = True
+                    llm_logger.warning(
+                        "LLM %s: %s, retrying once in %.0fs", purpose, type(exc).__name__, LLM_TRANSIENT_BACKOFF
+                    )
+                    await asyncio.sleep(LLM_TRANSIENT_BACKOFF)
+                    continue
                 raise
             llm_logger.warning(
-                "LLM %s: rate limited (429), retry after %.1fs (attempt %d)", purpose, wait, attempt
+                "LLM %s: rate limited (429), retry after %.1fs (attempt %d)",
+                purpose,
+                wait,
+                2 if rate_limit_retried else 1,
             )
-            if attempt == 1 and wait <= LLM_RETRY_MAX_WAIT:
+            if not rate_limit_retried and wait <= LLM_RETRY_MAX_WAIT:
+                rate_limit_retried = True
                 await asyncio.sleep(wait)
                 continue
             raise LLMBusyError(max(1, math.ceil(wait))) from exc
@@ -176,7 +209,6 @@ async def call_llm(prompt: str, *, purpose: str, max_tokens: int) -> str:
             time.perf_counter() - started,
         )
         return llm_text(response)
-    raise AssertionError("unreachable")
 
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -199,6 +231,8 @@ class UnreadablePDFError(ValueError):
 
 
 # ---------- Files ----------
+# PDFs are stored through file_storage (local disk or Supabase Storage). Rows from
+# before per-document paths (file_path NULL or cwd-relative) only exist on local disk.
 
 def safe_filename(filename: str) -> str:
     """Strip any directory components from an uploaded filename."""
@@ -212,12 +246,17 @@ def new_document_file_path(session_id: int, document_id: int) -> str:
     return f"{session_id}/{document_id}_{uuid.uuid4().hex}.pdf"
 
 
-_STORAGE_PATH_RE = re.compile(r"^\d+/\d+_[0-9a-f]{32}\.pdf$")
+_STORAGE_PATH_RE = STORAGE_PATH_RE
+
+
+def _local_root() -> Path:
+    storage = get_storage()
+    return storage.root if isinstance(storage, LocalStorage) else STORAGE_DIR
 
 
 def absolute_storage_path(file_path: str) -> Path:
     path = Path(file_path)
-    return path if path.is_absolute() else STORAGE_DIR / path
+    return path if path.is_absolute() else _local_root() / path
 
 
 def _legacy_candidates(document: Document) -> List[Path]:
@@ -231,12 +270,12 @@ def _legacy_candidates(document: Document) -> List[Path]:
         candidates = []
     names.append(f"session_{document.session_id}_{document.filename}")
     for name in names:
-        candidates += [STORAGE_DIR / name, LEGACY_STORAGE_DIR / name]
+        candidates += [_local_root() / name, LEGACY_STORAGE_DIR / name]
     return candidates
 
 
 def resolve_document_path(document: Document) -> Optional[Path]:
-    """Locate a document's PDF.
+    """Locate a document's PDF on local disk (STORAGE_BACKEND=local).
 
     Document.file_path is authoritative. The legacy name-based lookup is only used
     when it is NULL, or when it holds a pre-change cwd-relative path that isn't
@@ -252,6 +291,48 @@ def resolve_document_path(document: Document) -> Optional[Path]:
         if candidate.is_file():
             return candidate
     return None
+
+
+def _uses_local_disk() -> bool:
+    return isinstance(get_storage(), LocalStorage)
+
+
+def stored_path(document: Document) -> Optional[str]:
+    """The document's current-format storage path, or None (legacy or missing)."""
+    path = (document.file_path or "").replace("\\", "/")
+    return path if STORAGE_PATH_RE.match(path) else None
+
+
+async def read_document_pdf(document: Document) -> Optional[bytes]:
+    """A document's PDF bytes from storage, or None when it can't be found."""
+    if _uses_local_disk():
+        path = resolve_document_path(document)
+        return await asyncio.to_thread(path.read_bytes) if path else None
+    path = stored_path(document)
+    return await get_storage().get(path) if path else None
+
+
+async def delete_document_file(document: Document) -> None:
+    """Delete a document's stored PDF. Problems are logged, never raised."""
+    try:
+        if _uses_local_disk():
+            path = resolve_document_path(document)
+            if path is not None and path.is_relative_to(_local_root()):
+                path.unlink(missing_ok=True)
+            return
+        path = stored_path(document)
+        if path:
+            await get_storage().delete([path])
+    except Exception:
+        logger.exception("Could not delete the stored file of document %s", document.id)
+
+
+async def delete_session_files(session_id: int) -> None:
+    """Delete every stored PDF of a notebook. Problems are logged, never raised."""
+    try:
+        await get_storage().delete_session(session_id)
+    except Exception:
+        logger.exception("Could not delete the stored files of session %s", session_id)
 
 
 # ---------- Extraction & chunking ----------
@@ -281,13 +362,16 @@ def sanitize_page_text(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
-def extract_pages(file_path: str) -> List[str]:
-    """Extract and sanitise text per page. Index 0 is page 1.
+PdfSource = Union[bytes, str, Path]
+
+
+def extract_pages(source: PdfSource) -> List[str]:
+    """Extract and sanitise text per page (from PDF bytes or a file path). Index 0 is page 1.
 
     Sanitising happens here, before splitting, so chunk text, char offsets and
     citation quotes all refer to the same page text.
     """
-    reader = PdfReader(file_path)
+    reader = PdfReader(BytesIO(source) if isinstance(source, (bytes, bytearray)) else source)
     return [sanitize_page_text(page.extract_text() or "") for page in reader.pages]
 
 
@@ -317,9 +401,10 @@ def build_page_chunks(pages: List[str]) -> List[dict]:
     return pieces
 
 
-async def index_document(session_db: AsyncSession, document: Document, file_path: str) -> str:
-    """(Re)build a document's chunks from its PDF. Returns the joined page text."""
-    pages = extract_pages(file_path)
+async def index_document(session_db: AsyncSession, document: Document, source: "PdfSource") -> str:
+    """(Re)build a document's chunks from its PDF and mark it ready. Returns the joined page text."""
+    # pypdf is CPU-bound: keep the event loop free (health checks, polling) meanwhile.
+    pages = await asyncio.to_thread(extract_pages, source)
     pieces = build_page_chunks(pages)
     if not pieces:
         raise UnreadablePDFError("PDF has no extractable text; please upload a PDF with text content")
@@ -335,6 +420,7 @@ async def index_document(session_db: AsyncSession, document: Document, file_path
     for piece, embedding in zip(pieces, vectors):
         session_db.add(Chunk(document_id=document.id, embedding=embedding, **piece))
     document.page_count = len(pages)
+    document.status = "ready"
     session_db.add(document)
     await session_db.commit()
     return "\n".join(pages)
@@ -463,7 +549,7 @@ async def update_notebook_summary(
     await session_db.commit()
 
 
-async def ingest_pdf(session_id: int, file_path: str, session_db: AsyncSession, document_id: int) -> bool:
+async def ingest_pdf(session_id: int, source: "PdfSource", session_db: AsyncSession, document_id: int) -> bool:
     """
     Ingest a PDF file:
     1. Extract text page by page and store embedded chunks (always)
@@ -480,7 +566,7 @@ async def ingest_pdf(session_id: int, file_path: str, session_db: AsyncSession, 
     if not document:
         raise ValueError(f"Document {document_id} not found")
 
-    text = await index_document(session_db, document, file_path)
+    text = await index_document(session_db, document, source)
 
     try:
         await update_notebook_summary(session_db, session, [(document, text)])

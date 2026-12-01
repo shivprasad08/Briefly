@@ -1,0 +1,65 @@
+# Render Blueprint for the Briefly API (docs/DEPLOY.md walks through it).
+# Render > New > Blueprint > pick this repository. Every value is entered in the
+# dashboard (sync: false); nothing secret lives in this file. Blank optional values
+# fall back to the defaults noted beside them.
+services:
+  - type: web
+    name: briefly-api
+    runtime: docker
+    plan: free
+    # Pick the region closest to your Supabase project.
+    region: oregon
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    # Frontend-only changes don't redeploy the API.
+    buildFilter:
+      paths:
+        - backend/**
+      ignoredPaths:
+        - backend/tests/**
+        - backend/test_*.py
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # ---- required ----
+      - key: DATABASE_URL # Supabase Session pooler URI (port 5432)
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: SECRET_KEY # long random string (JWT signing)
+        sync: false
+      - key: ALLOWED_ORIGINS # your Vercel URL(s), comma-separated, no trailing slash
+        sync: false
+      - key: STORAGE_BACKEND # supabase
+        sync: false
+      - key: SUPABASE_URL # https://<project-ref>.supabase.co
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY # server-side only
+        sync: false
+      # ---- optional (blank = default) ----
+      - key: SUPABASE_BUCKET # documents
+        sync: false
+      - key: GROQ_MODEL # openai/gpt-oss-20b
+        sync: false
+      - key: GROQ_REASONING_EFFORT # low (set it: blank turns reasoning effort off)
+        sync: false
+      - key: GOOGLE_CLIENT_ID # only for Google sign-in
+        sync: false
+      - key: DATABASE_SSL # auto (SSL required for non-local hosts)
+        sync: false
+      - key: DB_POOL_SIZE # 3
+        sync: false
+      - key: DB_MAX_OVERFLOW # 2
+        sync: false
+      - key: RERANKER # none in the image (local needs more than 512 MB)
+        sync: false
+      - key: EMBED_BATCH_SIZE # 8
+        sync: false
+      - key: INDEX_SYNC_TIMEOUT # 25 (seconds before an upload answers 202)
+        sync: false
+      - key: LLM_RETRY_MAX_WAIT # 10
+        sync: false
+      - key: LLM_TRANSIENT_BACKOFF # 1
+        sync: false
+      - key: FINAL_TOP_N # 6
+        sync: false

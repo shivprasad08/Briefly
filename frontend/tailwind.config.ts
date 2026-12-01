@@ -10,6 +10,8 @@ const config: Config = {
     './pages/**/*.{js,ts,jsx,tsx,mdx}',
     './components/**/*.{js,ts,jsx,tsx,mdx}',
     './app/**/*.{js,ts,jsx,tsx,mdx}',
+    // Shared class strings (lib/utils.ts, lib/answer-style.ts).
+    './lib/**/*.{js,ts,jsx,tsx}',
   ],
   theme: {
     // Type scale (px / line-height). base is the UI size; md is the serif reading size.
@@ -38,6 +40,8 @@ const config: Config = {
         sans: ['var(--font-geist-sans)', 'ui-sans-serif', 'system-ui', 'sans-serif'],
         mono: ['var(--font-geist-mono)', 'ui-monospace', 'SFMono-Regular', 'monospace'],
         serif: ['var(--font-newsreader)', 'ui-serif', 'Georgia', 'serif'],
+        // Answers' <em>: Newsreader's italic face (loaded on demand), then the regular face.
+        'serif-italic': ['var(--font-newsreader-italic)', 'var(--font-newsreader)', 'ui-serif', 'Georgia', 'serif'],
       },
       colors: {
         paper: token('paper'),

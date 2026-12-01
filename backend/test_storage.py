@@ -156,7 +156,7 @@ def test_sparse_retrieve_returns_empty_without_querying_when_no_terms():
 # ---------- database guard ----------
 
 @pytest.mark.parametrize(
-    "url", ["sqlite+aiosqlite:///./meeting_assistant.db", "postgresql://u:p@localhost/db"]
+    "url", ["sqlite+aiosqlite:///./meeting_assistant.db", "mysql+aiomysql://u:p@localhost/db"]
 )
 def test_require_postgres_refuses_other_drivers(url):
     with pytest.raises(RuntimeError) as error:
@@ -166,5 +166,14 @@ def test_require_postgres_refuses_other_drivers(url):
     )
 
 
-def test_require_postgres_accepts_asyncpg():
-    database.require_postgres("postgresql+asyncpg://u:p@localhost:5432/db")
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+asyncpg://u:p@localhost:5432/db",
+        # As Supabase shows it: normalised to asyncpg.
+        "postgresql://u:p@aws-0-eu-west-1.pooler.supabase.com:5432/postgres?sslmode=require",
+        "postgres://u:p@localhost/db",
+    ],
+)
+def test_require_postgres_accepts_postgres_urls(url):
+    database.require_postgres(url)

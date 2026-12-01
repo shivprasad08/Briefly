@@ -10,11 +10,9 @@ import threading
 import time
 from typing import Any, List, Optional, Sequence
 
-from config import BACKEND_DIR, RERANKER, RERANKER_MODEL
+from config import MODEL_CACHE_DIR, MODEL_THREADS, RERANKER, RERANKER_MODEL
 
 logger = logging.getLogger(__name__)
-
-MODEL_CACHE_DIR = BACKEND_DIR / ".models"
 # Cross-encoders read at most ~512 tokens; longer passages only cost time.
 MAX_PASSAGE_CHARS = 2000
 
@@ -25,7 +23,12 @@ _model_lock = threading.Lock()
 def _create_model(model_name: str, cache_dir: str):
     from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-    return TextCrossEncoder(model_name=model_name, cache_dir=cache_dir)
+    return TextCrossEncoder(model_name=model_name, cache_dir=cache_dir, threads=MODEL_THREADS)
+
+
+def is_loaded() -> bool:
+    """Whether the cross-encoder is in memory (never loads it)."""
+    return _model is not None
 
 
 def get_model():

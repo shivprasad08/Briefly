@@ -121,6 +121,26 @@ def fake_local_reranker(request, monkeypatch):
     monkeypatch.setattr(reranker, "score_passages", fake_rerank_scores)
 
 
+@pytest.fixture(autouse=True)
+def local_test_storage():
+    """Store uploads on local disk at service.STORAGE_DIR, read at call time, so tests
+    that monkeypatch service.STORAGE_DIR keep files in their tmp_path."""
+    import file_storage
+    import service
+
+    class ServiceDirStorage(file_storage.LocalStorage):
+        def __init__(self):
+            pass
+
+        @property
+        def root(self):
+            return service.STORAGE_DIR
+
+    file_storage.set_storage(ServiceDirStorage())
+    yield
+    file_storage.set_storage(None)
+
+
 @pytest.fixture
 def client():
     app.dependency_overrides[rate_limit] = lambda: None

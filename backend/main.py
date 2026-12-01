@@ -1,7 +1,7 @@
+import asyncio
 import hashlib
 import logging
 import os
-import shutil
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from fastapi import BackgroundTasks, FastAPI, Depends, UploadFile, File, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -27,12 +27,15 @@ from models import (
     ConversationMessageRole,
     PasswordResetToken,
 )
-from database import init_db, get_session, close_db, require_postgres
+from database import async_session, check_db, init_db, get_session, close_db, require_postgres
+import embeddings
+import reranker
+from config import ALLOWED_ORIGINS, INDEX_SYNC_TIMEOUT, RERANKER, STORAGE_BACKEND
 from embeddings import EmbeddingUnavailableError
+from file_storage import LocalStorage, SupabaseStorage, get_storage
 import service
 from service import UnreadablePDFError
 from service import (
-    absolute_storage_path,
     chat_with_documents,
     ingest_pdf,
     new_document_file_path,
@@ -74,7 +77,7 @@ UPLOAD_FAILED_MESSAGE = "Couldn't process this PDF. Please try again or use anot
 CHAT_FAILED_MESSAGE = "Something went wrong answering this question."
 
 
-async def discard_failed_upload(session: AsyncSession, document_id: int, file_path: Path) -> None:
+async def discard_failed_upload(session: AsyncSession, document_id: int, file_path: str) -> None:
     """Remove every trace of a failed upload: chunks, Document row and stored file.
 
     The session may be in a failed transaction (e.g. a DB error during flush), so
@@ -90,9 +93,54 @@ async def discard_failed_upload(session: AsyncSession, document_id: int, file_pa
         await session.rollback()
     finally:
         try:
-            file_path.unlink(missing_ok=True)
-        except OSError:
+            await get_storage().delete([file_path])
+        except Exception:
             logger.exception("Could not delete file for failed upload %s", document_id)
+
+
+# An upload still "indexing" this long after it was created lost its background task
+# (the server restarted or redeployed mid-upload). Younger ones are left alone: during a
+# deploy the previous instance may still be finishing them.
+STALE_INDEXING_AFTER = timedelta(minutes=10)
+STALE_SWEEP_INTERVAL = 300  # seconds between checks while the server runs
+
+
+async def discard_stale_uploads(now: datetime | None = None) -> list[int]:
+    """Treat stale "indexing" uploads as failed: remove their chunks, row and stored
+    file exactly like a failed background upload (discard_failed_upload), so the UI
+    never shows "Indexing…" forever. Uploads this process is indexing are skipped.
+    Returns the ids removed; problems are logged, never raised."""
+    cutoff = (now or datetime.utcnow()) - STALE_INDEXING_AFTER
+    removed: list[int] = []
+    try:
+        async with async_session() as session:
+            rows = (
+                await session.execute(
+                    select(Document.id, Document.file_path).where(
+                        (Document.status == "indexing") & (Document.upload_timestamp < cutoff)
+                    )
+                )
+            ).all()
+            for document_id, file_path in rows:
+                if document_id in _indexing_documents:
+                    continue
+                logger.warning(
+                    "Upload %s was still indexing after %s (interrupted by a restart); marking it failed",
+                    document_id,
+                    STALE_INDEXING_AFTER,
+                )
+                await discard_failed_upload(session, document_id, file_path)
+                removed.append(document_id)
+    except Exception:
+        logger.exception("Could not check for interrupted uploads")
+    return removed
+
+
+async def sweep_stale_uploads_periodically() -> None:
+    """Catch uploads that were too young to judge at startup once they go stale."""
+    while True:
+        await asyncio.sleep(STALE_SWEEP_INTERVAL)
+        await discard_stale_uploads()
 
 
 @asynccontextmanager
@@ -101,13 +149,26 @@ async def lifespan(app: FastAPI):
     try:
         print("[*] FastAPI startup...")
         require_postgres()
-        await init_db()
-        print("[OK] Startup complete, server ready!")
+        await init_db()  # migrate_db.run_migration: idempotent, enables pgvector
+        storage = get_storage()
+        if isinstance(storage, SupabaseStorage):
+            if await storage.ensure_bucket():
+                print(f"[OK] Created private storage bucket {storage.bucket!r}")
+        await discard_stale_uploads()
+        sweeper = asyncio.create_task(sweep_stale_uploads_periodically())
+        # Models load on first use (upload or question), not here: startup stays
+        # fast and small, and /health never loads them.
+        print(f"[OK] Startup complete (storage: {storage.name}), server ready!")
     except Exception as e:
         print(f"[!] Startup failed: {e}")
         raise
     yield
     print("[*] FastAPI shutdown...")
+    sweeper.cancel()
+    # Let background indexing finish its current step rather than stop mid-write.
+    if _indexing_tasks:
+        await asyncio.wait(set(_indexing_tasks), timeout=10)
+    await get_storage().aclose()
     await close_db()
 
 
@@ -121,11 +182,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware
+# CORS: the browser origins in ALLOWED_ORIGINS (comma-separated). Auth uses bearer
+# tokens, not cookies; credentials are allowed only with explicit origins, never "*".
+_any_origin = "*" in ALLOWED_ORIGINS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["*"] if _any_origin else ALLOWED_ORIGINS,
+    allow_credentials=not _any_origin,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -267,6 +330,8 @@ class DocumentResponse(BaseModel):
     filename: str
     page_count: int | None = None
     upload_timestamp: datetime
+    # "indexing" while a long upload is embedded in the background, then "ready".
+    status: str = "ready"
 
     class Config:
         from_attributes = True
@@ -464,8 +529,24 @@ def rate_limit(request: Request):
 # Routes
 @app.get("/health")
 async def health_check():
-    """Health check endpoint."""
-    return {"status": "healthy"}
+    """Liveness plus a database round trip (SELECT 1). Cheap: never loads the models.
+
+    200 when the database answers, 503 when it doesn't. The keep-alive workflow calls
+    it so the database sees activity.
+    """
+    database_ok = await check_db()
+    body = {
+        "status": "ok" if database_ok else "degraded",
+        "database": "ok" if database_ok else "unreachable",
+        "storage": STORAGE_BACKEND,
+        "models": {
+            "embedding": "loaded" if embeddings.is_loaded() else "not loaded",
+            "reranker": "disabled"
+            if RERANKER == "none"
+            else ("loaded" if reranker.is_loaded() else "not loaded"),
+        },
+    }
+    return JSONResponse(body, status_code=200 if database_ok else 503)
 
 
 @app.post("/auth/signup", response_model=TokenResponse, dependencies=[Depends(rate_limit)])
@@ -945,10 +1026,16 @@ async def delete_session(
     if not db_session:
         raise HTTPException(status_code=404, detail="Session not found")
     
+    documents = (
+        await session.execute(select(Document).where(Document.session_id == session_id))
+    ).scalars().all()
     await session.delete(db_session)
     await session.commit()
-    # Uploaded PDFs live in STORAGE_DIR/{session_id}/.
-    shutil.rmtree(service.STORAGE_DIR / str(session_id), ignore_errors=True)
+    # Stored PDFs live under {session_id}/; legacy local files are removed one by one.
+    await service.delete_session_files(session_id)
+    for document in documents:
+        if service.stored_path(document) is None:
+            await service.delete_document_file(document)
     return {"status": "deleted"}
 
 
@@ -971,67 +1058,126 @@ async def list_session_conversations(
     return [conversation_response(c) for c in result.scalars().all()]
 
 
-@app.post("/sessions/{session_id}/upload", response_model=UploadResponse)
+# Background indexing tasks (strong references, so they aren't garbage collected).
+_indexing_tasks: set[asyncio.Task] = set()
+# Documents this process is indexing right now (never treated as stale).
+_indexing_documents: set[int] = set()
+
+
+async def index_upload(session_id: int, document_id: int, file_path: str, content: bytes) -> bool:
+    """Chunks, embeddings and the notebook summary for a stored upload, in its own DB
+    session so it can outlive the request. On failure the upload is removed and the
+    error re-raised. Returns True when the notebook summary was updated."""
+    _indexing_documents.add(document_id)
+    try:
+        async with async_session() as db:
+            try:
+                return await ingest_pdf(session_id, content, db, document_id)
+            except BaseException:
+                await discard_failed_upload(db, document_id, file_path)
+                raise
+    finally:
+        _indexing_documents.discard(document_id)
+
+
+def _log_background_result(task: asyncio.Task) -> None:
+    _indexing_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("Indexing failed: %s: %s", type(exc).__name__, exc)
+
+
+@app.post(
+    "/sessions/{session_id}/upload",
+    response_model=UploadResponse,
+    responses={202: {"model": UploadResponse, "description": "Stored; indexing continues in the background."}},
+)
 async def upload_document(
     session_id: int,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    """Upload a PDF to a session."""
-    # Validate session exists and belongs to user
-    query = select(DBSession).where(
-        (DBSession.id == session_id) & (DBSession.user_id == current_user.id)
-    )
-    result = await session.execute(query)
-    db_session = result.scalar_one_or_none()
-    
-    if not db_session:
-        raise HTTPException(status_code=404, detail="Session not found")
-    
+    """Upload a PDF to a session.
+
+    200: indexed (searchable) within INDEX_SYNC_TIMEOUT seconds.
+    202: stored and still indexing in the background. The document is listed with
+         status "indexing" and becomes "ready", or disappears if indexing fails.
+    """
+    await get_owned_session(session, session_id, current_user)
+
     # Validate file type
     if not file.filename.endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are allowed")
-    
+
     # The original filename is display-only; the file is stored under a unique
-    # STORAGE_DIR/{session_id}/{document_id}_{uuid}.pdf path.
+    # {session_id}/{document_id}_{uuid}.pdf path.
     filename = safe_filename(file.filename)
     content = await file.read()
 
-    document = Document(session_id=session_id, filename=filename)
+    document = Document(session_id=session_id, filename=filename, status="indexing")
     session.add(document)
     await session.flush()
     document_id = document.id
     document.file_path = new_document_file_path(session_id, document_id)
-    file_path = absolute_storage_path(document.file_path)
+    file_path = document.file_path
     try:
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_bytes(content)
+        await get_storage().put(file_path, content)
         await session.commit()
     except Exception:
         await session.rollback()
-        file_path.unlink(missing_ok=True)
-        raise
-
-    # Ingest PDF (chunks + embeddings, then summary)
-    try:
-        summary_updated = await ingest_pdf(session_id, str(file_path), session, document_id)
-    except Exception as e:
-        await discard_failed_upload(session, document_id, file_path)
-        if isinstance(e, EmbeddingUnavailableError):
-            logger.warning("Upload failed for document %s: %s", document_id, e)
-            raise HTTPException(status_code=503, detail=str(e))
-        if isinstance(e, UnreadablePDFError):
-            raise HTTPException(status_code=400, detail=str(e))
-        # Never echo exception text: DB errors include SQL, document text and vectors.
-        logger.exception("Upload failed for document %s", document_id)
+        try:
+            await get_storage().delete([file_path])
+        except Exception:
+            logger.exception("Could not delete file for failed upload %s", document_id)
+        logger.exception("Storing upload %s failed", document_id)
         raise HTTPException(status_code=500, detail=UPLOAD_FAILED_MESSAGE)
-    
-    stored = await session.get(Document, document_id)
+
+    # Ingest PDF (chunks + embeddings, then summary), answering within the time budget.
+    task = asyncio.create_task(index_upload(session_id, document_id, file_path, content))
+    _indexing_tasks.add(task)
+    task.add_done_callback(_log_background_result)
+    done, _ = await asyncio.wait({task}, timeout=INDEX_SYNC_TIMEOUT)
+
+    if task not in done:
+        logger.info(
+            "Upload %s still indexing after %.0fs; continuing in the background",
+            document_id,
+            INDEX_SYNC_TIMEOUT,
+        )
+        return JSONResponse(
+            status_code=202,
+            content=UploadResponse(
+                document_id=document_id,
+                filename=filename,
+                page_count=None,
+                status="indexing",
+                summary_updated=False,
+                summary_pending=False,
+            ).model_dump(),
+        )
+
+    exc = task.exception()
+    if exc is not None:
+        if isinstance(exc, EmbeddingUnavailableError):
+            logger.warning("Upload failed for document %s: %s", document_id, exc)
+            raise HTTPException(status_code=503, detail=str(exc))
+        if isinstance(exc, UnreadablePDFError):
+            raise HTTPException(status_code=400, detail=str(exc))
+        # Never echo exception text: DB errors include SQL, document text and vectors.
+        logger.error("Upload failed for document %s", document_id, exc_info=exc)
+        raise HTTPException(status_code=500, detail=UPLOAD_FAILED_MESSAGE)
+
+    summary_updated = task.result()
+    page_count = (
+        await session.execute(select(Document.page_count).where(Document.id == document_id))
+    ).scalar_one_or_none()
     return UploadResponse(
         document_id=document_id,
         filename=filename,
-        page_count=stored.page_count if stored else None,
+        page_count=page_count,
         status="uploaded",
         summary_updated=summary_updated,
         summary_pending=not summary_updated,
@@ -1079,13 +1225,21 @@ async def delete_document(
     ).scalar_one_or_none()
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found")
-    path = resolve_document_path(document)
     await session.execute(delete(Chunk).where(Chunk.document_id == document_id))
     await session.delete(document)
     await session.commit()
-    if path is not None and path.is_relative_to(service.STORAGE_DIR):
-        path.unlink(missing_ok=True)
+    await service.delete_document_file(document)
     return {"status": "deleted"}
+
+
+def inline_disposition(filename: str) -> str:
+    """Content-Disposition for an inline PDF, as FileResponse writes it (RFC 5987 for non-ASCII)."""
+    from urllib.parse import quote
+
+    quoted = quote(filename)
+    if quoted != filename:
+        return f"inline; filename*=utf-8''{quoted}"
+    return f'inline; filename="{filename}"'
 
 
 @app.get(
@@ -1119,16 +1273,34 @@ async def get_document_file(
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    path = resolve_document_path(document)
-    if path is None:
+    storage = get_storage()
+    if isinstance(storage, LocalStorage):
+        path = resolve_document_path(document)  # also finds legacy local files
+        if path is None:
+            raise HTTPException(status_code=404, detail="Document file not found")
+        return FileResponse(
+            path,
+            media_type="application/pdf",
+            filename=document.filename,
+            content_disposition_type="inline",
+        )
+
+    path = service.stored_path(document)
+    stored = await storage.open(path) if path else None
+    if stored is None:
         raise HTTPException(status_code=404, detail="Document file not found")
 
-    return FileResponse(
-        path,
-        media_type="application/pdf",
-        filename=document.filename,
-        content_disposition_type="inline",
-    )
+    async def body():
+        try:
+            async for chunk in stored.chunks:
+                yield chunk
+        finally:
+            await stored.close()
+
+    headers = {"Content-Disposition": inline_disposition(document.filename)}
+    if stored.size is not None:
+        headers["Content-Length"] = str(stored.size)
+    return StreamingResponse(body(), media_type="application/pdf", headers=headers)
 
 
 @app.post("/sessions/{session_id}/chat", response_model=ChatResponse)

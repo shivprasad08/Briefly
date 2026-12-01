@@ -7,7 +7,8 @@
  * - Failures throw ApiError whose message is the backend's `detail` (already safe
  *   and readable), so callers can show it directly.
  */
-import { LOGIN_PATH, clearAuth, getAccessToken, getRefreshToken, saveAuth } from "./auth";
+import { LOGIN_PATH, clearAuth, isPublicPath, getAccessToken, getRefreshToken, saveAuth } from "./auth";
+import { serverWake } from "./server-wake";
 
 export const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
@@ -53,6 +54,8 @@ export interface DocumentResponse {
   filename: string;
   page_count: number | null;
   upload_timestamp: string;
+  /** "indexing" while a long upload is processed in the background (the upload returned 202), then "ready". */
+  status?: "indexing" | "ready" | string;
 }
 
 export interface UploadResponse {
@@ -177,11 +180,11 @@ async function refreshTokens(): Promise<boolean> {
   if (!refreshToken) return false;
   refreshInFlight ??= (async () => {
     try {
-      const response = await fetch(`${API_BASE_URL}/auth/refresh`, {
+      const response = await serverWake.track(fetch(`${API_BASE_URL}/auth/refresh`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: refreshToken }),
-      });
+      }));
       if (!response.ok) return false;
       saveAuth((await response.json()) as TokenResponse);
       return true;
@@ -196,7 +199,7 @@ async function refreshTokens(): Promise<boolean> {
 
 function sendToLogin(): void {
   clearAuth();
-  if (typeof window !== "undefined" && window.location.pathname !== LOGIN_PATH) {
+  if (typeof window !== "undefined" && !isPublicPath(window.location.pathname)) {
     window.location.assign(LOGIN_PATH);
   }
 }
@@ -222,12 +225,15 @@ async function request<T>(path: string, options: RequestOptions = {}, allowRefre
 
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
-      method: options.method ?? "GET",
-      headers,
-      body,
-      signal: options.signal,
-    });
+    // A slow first request after the host has idled means the server is waking up.
+    response = await serverWake.track(
+      fetch(`${API_BASE_URL}${path}`, {
+        method: options.method ?? "GET",
+        headers,
+        body,
+        signal: options.signal,
+      }),
+    );
   } catch (error) {
     if ((error as Error)?.name === "AbortError") throw error;
     throw new ApiError(0, "Can't reach the Briefly server. Is the backend running?");

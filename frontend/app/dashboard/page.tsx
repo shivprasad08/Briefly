@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { Plus, Search } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { AccountMenu } from "@/components/library/account-menu";
+import { ServerWakeNote } from "@/components/server-wake-note";
 import { NotebookList, NotebookListSkeleton, listFrame, rowElement } from "@/components/library/notebook-list";
 import { PageDropIndicator, usePageDrop } from "@/components/library/page-drop";
 import { Button } from "@/components/ui/button";
@@ -30,7 +31,7 @@ import {
   logout,
   renameSession,
 } from "@/lib/api";
-import { getUserEmail, useRequireAuth } from "@/lib/auth";
+import { HOME_PATH, getUserEmail, useRequireAuth } from "@/lib/auth";
 import { isTypingTarget, useDelayedFlag } from "@/lib/hooks";
 import { UNTITLED_NOTEBOOK, isPdf, matchesQuery, notebookNameFromFile } from "@/lib/library";
 import { stashUploads } from "@/lib/pending-uploads";
@@ -177,7 +178,7 @@ export default function Library() {
 
   const signOut = async () => {
     await logout();
-    router.replace("/");
+    router.replace(HOME_PATH);
   };
 
   if (!authReady) return <div className="min-h-dvh bg-paper" />;
@@ -215,6 +216,8 @@ export default function Library() {
               </Button>
             )}
           </div>
+
+          <ServerWakeNote />
 
           {firstRun ? null : (
             <div className="relative">

@@ -1,11 +1,26 @@
+# Never copy secrets or local state into the image.
 .env
+.env.*
+!.env.example
 .models/
 storage/
 backend/
 faiss_indexes/
+*.db
+*.sqlite3
+
+# Virtualenvs and caches
 venv/
 venv2/
+.venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 .pytest.sqlite3
+
+# Tests and local tooling (not needed at runtime)
+tests/
+test_*.py
+conftest.py
+start.bat
+package-lock.json

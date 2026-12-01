@@ -13,12 +13,12 @@ import threading
 import time
 from typing import Any, List, Optional
 
-from config import BACKEND_DIR, EMBEDDING_MODEL
+from config import EMBED_BATCH_SIZE, EMBEDDING_MODEL, MODEL_CACHE_DIR, MODEL_THREADS
 
 logger = logging.getLogger(__name__)
 
-MODEL_CACHE_DIR = BACKEND_DIR / ".models"
-BATCH_SIZE = 32
+# Small batches keep peak memory low on a 512 MB host (EMBED_BATCH_SIZE, default 8).
+BATCH_SIZE = EMBED_BATCH_SIZE
 
 # fastembed's ONNX BGE models embed queries and passages identically (no prefix).
 # The BGE v1.5 model card recommends this instruction for retrieval queries only;
@@ -59,7 +59,14 @@ _model_lock = threading.Lock()
 def _create_model(model_name: str, cache_dir: str):
     from fastembed import TextEmbedding
 
-    return TextEmbedding(model_name=model_name, cache_dir=cache_dir)
+    # One ONNX Runtime thread (MODEL_THREADS): the free host has a tenth of a CPU, and
+    # every extra thread costs memory without making anything faster.
+    return TextEmbedding(model_name=model_name, cache_dir=cache_dir, threads=MODEL_THREADS)
+
+
+def is_loaded() -> bool:
+    """Whether the model is in memory (never loads it)."""
+    return _model is not None
 
 
 def get_model():

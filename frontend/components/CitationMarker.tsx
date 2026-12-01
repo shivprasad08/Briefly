@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import type { Citation } from "@/lib/api";
 import { cn, focusRing } from "@/lib/utils";
 import { PageRef } from "@/components/ui/page-ref";
+import { citationMarkerClass } from "@/lib/answer-style";
 
 interface CitationMarkerProps {
   n: number;
@@ -92,15 +93,7 @@ export function CitationMarker({ n, citation, onCite, active = false }: Citation
         aria-label={label}
         aria-pressed={active}
         aria-describedby={open ? cardId : undefined}
-        className={cn(
-          "mx-[1px] inline-flex h-[18px] items-center rounded-sm border-b px-1 align-[1px]",
-          "font-mono text-xs font-medium tabular-nums leading-none text-mark-ink",
-          "transition-colors duration-1 ease-standard",
-          active
-            ? "border-mark-strong bg-mark-strong/40"
-            : "border-transparent bg-mark hover:border-mark-strong active:bg-mark-strong/40",
-          focusRing,
-        )}
+        className={citationMarkerClass(active)}
       >
         [{n}]
       </button>
