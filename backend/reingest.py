@@ -3,9 +3,10 @@
     python reingest.py --session 12
     python reingest.py --all
 
-Embeddings come from the local model (embeddings.py). Summaries are left
-untouched. A document whose PDF can't be found or can't be embedded keeps its
-existing chunks.
+Embeddings come from the local model (embeddings.py). PDFs are read through
+the configured storage (STORAGE_BACKEND: local disk or Supabase Storage).
+Summaries are left untouched. A document whose PDF can't be found or can't be
+embedded keeps its existing chunks.
 """
 import argparse
 import asyncio
@@ -19,11 +20,19 @@ from sqlalchemy import func
 from sqlmodel import select
 
 from database import async_session
+from file_storage import get_storage
 from models import Chunk, Document
-from service import index_document, resolve_document_path
+from service import index_document, read_document_pdf
 
 
 async def reingest(session_id: int | None) -> int:
+    try:
+        return await _reingest(session_id)
+    finally:
+        await get_storage().aclose()
+
+
+async def _reingest(session_id: int | None) -> int:
     failures = 0
     async with async_session() as db:
         query = select(Document.id).order_by(Document.session_id, Document.id)
@@ -38,14 +47,19 @@ async def reingest(session_id: int | None) -> int:
             # Reload each time: a rollback after a failure expires loaded objects.
             document = await db.get(Document, document_id)
             label = f"session {document.session_id} / document {document.id} ({document.filename})"
-            path = resolve_document_path(document)
-            if path is None:
+            try:
+                pdf = await read_document_pdf(document)
+            except Exception as exc:  # storage unreachable: report, keep going
+                print(f"[fail] {label}: could not read the PDF: {exc}")
+                failures += 1
+                continue
+            if pdf is None:
                 print(f"[skip] {label}: PDF not found (file_path={document.file_path!r})")
                 failures += 1
                 continue
             started = time.perf_counter()
             try:
-                await index_document(db, document, str(path))
+                await index_document(db, document, pdf)
             except Exception as exc:  # keep going with the other documents
                 await db.rollback()
                 print(f"[fail] {label}: {exc}")

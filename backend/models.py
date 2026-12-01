@@ -102,6 +102,9 @@ class Document(SQLModel, table=True):
     # was rate limited or failed at upload); the next successful summary call fills it.
     # The database default matches migrate_db.py, so inserts that omit it still work.
     summary_pending: bool = Field(default=False, sa_column_kwargs={"server_default": sa_false()})
+    # "indexing" while a long upload is embedded in the background (the upload
+    # returned 202), then "ready". Default and server default match migrate_db.py.
+    status: str = Field(default="ready", sa_column_kwargs={"server_default": "ready"})
     # Relationship back to session already defined above
     session: Optional[Session] = Relationship(
         back_populates="documents",

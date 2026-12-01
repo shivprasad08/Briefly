@@ -86,7 +86,7 @@ def test_model_loads_once_across_threads(fake_model):
     assert fake_model["args"] == (embeddings.EMBEDDING_MODEL, str(embeddings.MODEL_CACHE_DIR))
 
 
-def test_passages_use_passage_embed_in_batches_of_32_without_prefix(fake_model):
+def test_passages_use_passage_embed_in_small_batches_without_prefix(fake_model):
     texts = [f"chunk {i}" for i in range(70)]
 
     vectors = embeddings.embed_texts(texts)
@@ -95,7 +95,9 @@ def test_passages_use_passage_embed_in_batches_of_32_without_prefix(fake_model):
     kind, sent, kwargs = fake_model["model"].calls[-1]
     assert kind == "passage"
     assert sent == texts  # passages are never prefixed
-    assert kwargs == {"batch_size": 32}
+    # EMBED_BATCH_SIZE (default 8): small batches keep peak memory low on a 512 MB host.
+    assert kwargs == {"batch_size": embeddings.BATCH_SIZE}
+    assert embeddings.BATCH_SIZE == 8
 
 
 def test_query_uses_query_embed_with_instruction_exactly_once(fake_model):

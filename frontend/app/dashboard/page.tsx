@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { Plus, Search } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { AccountMenu } from "@/components/library/account-menu";
+import { ServerWakeNote } from "@/components/server-wake-note";
 import { NotebookList, NotebookListSkeleton, listFrame, rowElement } from "@/components/library/notebook-list";
 import { PageDropIndicator, usePageDrop } from "@/components/library/page-drop";
 import { Button } from "@/components/ui/button";
@@ -215,6 +216,8 @@ export default function Library() {
               </Button>
             )}
           </div>
+
+          <ServerWakeNote />
 
           {firstRun ? null : (
             <div className="relative">

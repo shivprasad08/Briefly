@@ -15,6 +15,7 @@ import { NotebookTitle } from "@/components/workspace/notebook-title";
 import { PdfViewer, type CitationTarget } from "@/components/workspace/pdf-viewer";
 import { ResizeHandle } from "@/components/workspace/resize-handle";
 import { ShortcutsDialog } from "@/components/workspace/shortcuts-dialog";
+import { ServerWakeNote } from "@/components/server-wake-note";
 import { SourceRail, type UploadItem } from "@/components/workspace/source-rail";
 import { SourcesSheet } from "@/components/workspace/sources-sheet";
 import {
@@ -36,6 +37,7 @@ import {
 } from "@/lib/api";
 import { useRequireAuth } from "@/lib/auth";
 import { isTypingTarget, useDelayedFlag, useMediaQuery, usePersistentState } from "@/lib/hooks";
+import { isIndexing, waitForIndexing } from "@/lib/indexing";
 import { forgetPdfDocument } from "@/lib/pdf";
 import { takeUploads } from "@/lib/pending-uploads";
 
@@ -98,12 +100,38 @@ export default function NotebookWorkspace({
   const indexing = uploads.some((u) => u.status === "indexing");
   const showLoading = useDelayedFlag(!session && !notFound && !loadError, 150);
 
+  // Documents still indexing in the background (a long upload got 202) are shown
+  // as uploads in progress, not as openable sources, until they are ready.
   const refreshSources = useCallback(async () => {
     const [nextSession, nextDocuments] = await Promise.all([getSession(sessionId), listDocuments(sessionId)]);
+    const ready = nextDocuments.filter((d) => !isIndexing(d));
     setSession(nextSession);
-    setDocuments(nextDocuments);
-    return nextDocuments;
+    setDocuments(ready);
+    return ready;
   }, [sessionId]);
+
+  // Stop polling when the notebook closes.
+  const pollAbort = useRef<AbortController | null>(null);
+  useEffect(() => {
+    pollAbort.current = new AbortController();
+    return () => pollAbort.current?.abort();
+  }, [sessionId]);
+
+  /** Wait for a background-indexed document, then show it (or the failure). */
+  const followIndexing = useCallback(
+    async (key: string, documentId: number) => {
+      try {
+        await waitForIndexing(() => listDocuments(sessionId), documentId, { signal: pollAbort.current?.signal });
+        setUploads((current) => current.filter((u) => u.key !== key));
+        await refreshSources();
+        setSelectedId((id) => id ?? documentId);
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") return;
+        setUploads((current) => current.map((u) => (u.key === key ? { ...u, status: "failed", error: errorMessage(err) } : u)));
+      }
+    },
+    [sessionId, refreshSources],
+  );
 
   useEffect(() => {
     if (!authReady) return;
@@ -120,9 +148,19 @@ export default function NotebookWorkspace({
           listSessionConversations(sessionId),
         ]);
         if (!live) return;
+        const ready = nextDocuments.filter((d) => !isIndexing(d));
         setSession(nextSession);
-        setDocuments(nextDocuments);
-        setSelectedId((id) => id ?? nextDocuments[nextDocuments.length - 1]?.id ?? null);
+        setDocuments(ready);
+        setSelectedId((id) => id ?? ready[ready.length - 1]?.id ?? null);
+        // Uploads still indexing from before a reload: show them and wait for them.
+        const inProgress = nextDocuments.filter(isIndexing);
+        if (inProgress.length) {
+          setUploads((current) => [
+            ...current,
+            ...inProgress.map((d) => ({ key: `document-${d.id}`, name: d.filename, status: "indexing" as const })),
+          ]);
+          inProgress.forEach((d) => void followIndexing(`document-${d.id}`, d.id));
+        }
         const latest = conversations[0];
         if (latest) {
           const detail = await getConversation(latest.id);
@@ -147,7 +185,7 @@ export default function NotebookWorkspace({
     return () => {
       live = false;
     };
-  }, [authReady, sessionId]);
+  }, [authReady, sessionId, followIndexing]);
 
   // ---------- sources ----------
   const uploadFiles = useCallback(
@@ -159,6 +197,12 @@ export default function NotebookWorkspace({
         try {
           if (!file.name.toLowerCase().endsWith(".pdf")) throw new Error("Only PDF files can be added.");
           const result = await uploadDocument(sessionId, file);
+          if (result.status === "indexing") {
+            // Long PDF: the server keeps indexing in the background. Wait for it before
+            // the next file, so a small server isn't indexing two at once.
+            await followIndexing(key, result.document_id);
+            continue;
+          }
           setUploads((current) => current.filter((u) => u.key !== key));
           await refreshSources();
           setSelectedId((id) => id ?? result.document_id);
@@ -167,7 +211,7 @@ export default function NotebookWorkspace({
         }
       }
     },
-    [sessionId, refreshSources],
+    [sessionId, refreshSources, followIndexing],
   );
 
   // PDFs dropped on the library to create this notebook start uploading as soon as it opens.
@@ -344,6 +388,7 @@ export default function NotebookWorkspace({
             <Skeleton className="h-4 w-72" />
           </div>
         ) : null}
+        {loadError ? null : <ServerWakeNote className="mx-6 max-w-md" />}
       </div>
     );
   }
@@ -407,6 +452,8 @@ export default function NotebookWorkspace({
         <ThemeToggle />
       </header>
 
+      {/* A question after the host has idled wakes it: say so instead of looking stuck. */}
+      <ServerWakeNote className="mx-3 mt-2 shrink-0 self-start" />
       <main className="flex min-h-0 flex-1">
         {isNarrow ? null : (
         <SourceRail

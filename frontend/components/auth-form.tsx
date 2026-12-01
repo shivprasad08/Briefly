@@ -4,11 +4,13 @@ import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import { API_BASE_URL } from "@/lib/api";
 import { LOGIN_PATH, SIGN_UP_PATH, saveAuth } from "@/lib/auth";
+import { serverWake } from "@/lib/server-wake";
 import { SIGN_IN_TITLE, SIGN_UP_TITLE } from "@/lib/site";
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { PasswordInput } from "@/components/ui/password-input";
+import { ServerWakeNote } from "@/components/server-wake-note";
 import { cn, focusRing } from "@/lib/utils";
 
 export type AuthMode = "login" | "signup" | "forgot" | "reset";
@@ -88,11 +90,13 @@ export default function AuthForm({ initialMode = "login" }: { initialMode?: Auth
         : mode === "reset"
           ? { token: resetToken, new_password: password }
           : { email, password };
-      const res = await fetch(`${API_BASE_URL}${endpoint}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      const res = await serverWake.track(
+        fetch(`${API_BASE_URL}${endpoint}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
 
       const data = await res.json();
 
@@ -248,6 +252,7 @@ export default function AuthForm({ initialMode = "login" }: { initialMode?: Auth
         <Button type="submit" disabled={loading} className="mt-2 w-full">
           {submitLabel}
         </Button>
+        <ServerWakeNote />
       </form>
 
       <p className="mt-6 text-base text-ink-2">

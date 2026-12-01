@@ -75,9 +75,18 @@ class Migration:
     # ---- steps ----
 
     async def extension(self) -> None:
+        # On Supabase the extension may already be enabled (Database > Extensions,
+        # schema "extensions", which is on the default search_path).
         exists = (await self.run("SELECT 1 FROM pg_extension WHERE extname = 'vector'")).first()
         if not exists:
-            await self.run("CREATE EXTENSION IF NOT EXISTS vector")
+            try:
+                await self.run("CREATE EXTENSION IF NOT EXISTS vector")
+            except Exception as exc:
+                raise RuntimeError(
+                    "Could not enable the pgvector extension (CREATE EXTENSION vector). "
+                    "Enable it in the database first (Supabase: Database > Extensions > vector), "
+                    f"then restart. Cause: {type(exc).__name__}: {exc}"
+                ) from exc
             self.changed("enabled pgvector extension")
 
     async def tables(self) -> None:
@@ -181,6 +190,8 @@ async def run_migration(target_engine: Optional[AsyncEngine] = None) -> List[str
         await m.ensure_column("document", "file_path", "VARCHAR")
         await m.ensure_nullable("document", "file_path")
         await m.ensure_column("document", "summary_pending", "BOOLEAN DEFAULT FALSE NOT NULL")
+        # "indexing" while a long upload is embedded in the background, else "ready".
+        await m.ensure_column("document", "status", "VARCHAR DEFAULT 'ready' NOT NULL")
 
         # Conversation messages
         await m.ensure_column("messages", "citations", "JSON")
