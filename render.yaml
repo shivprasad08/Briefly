@@ -8,7 +8,7 @@ services:
     runtime: docker
     plan: free
     # Pick the region closest to your Supabase project.
-    region: oregon
+    region: singapore
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
     # Frontend-only changes don't redeploy the API.
